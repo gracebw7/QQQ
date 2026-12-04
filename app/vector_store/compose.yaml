@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: qqq
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting the database}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pg_vd_data:/var/lib/postgresql
       - ./pg-vd.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro

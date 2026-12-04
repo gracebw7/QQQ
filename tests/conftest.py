@@ -50,6 +50,38 @@ def response_data(paper_data, document_id):
 
 
 @pytest.fixture
+def ask_response_data(response_data, document_id, paper_data):
+    """A successful /api/ask response with one ingested paper and one evidence chunk."""
+    return {
+        "status": "ok",
+        "query": "how does lora save memory?",
+        "distilled_question": "How does LoRA reduce training memory?",
+        "reframe_message": None,
+        "queries": [{
+            "search_term": "LoRA memory",
+            "arxiv_query": 'abs:"low-rank adaptation" AND abs:memory',
+            "max_results": 3,
+        }],
+        "papers": [{
+            **paper,
+            "ingest_status": "ingested",
+            "ingest_error": None,
+        } for paper in response_data["papers"]],
+        "evidence": [{
+            "source_id": "S1",
+            "document_id": document_id,
+            "arxiv_id": paper_data["arxiv_id"],
+            "title": paper_data["title"],
+            "content": "LoRA reduces trainable parameters by 10,000 times.",
+            "start_line": 12,
+            "end_line": 13,
+            "page_nums": [3],
+            "similarity": 0.81,
+        }],
+    }
+
+
+@pytest.fixture
 def pdf_bytes():
     """Build a valid one-page PDF with offsets calculated from its bytes."""
     objects = [

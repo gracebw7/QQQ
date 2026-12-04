@@ -6,6 +6,13 @@ import streamlit as st
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
 
+INGEST_LABELS = {
+    "ingested": "Processed and added to the evidence store.",
+    "cached": "Already in the evidence store.",
+    "failed": "Could not be processed",
+    "skipped": "Not processed (no PDF).",
+}
+
 st.set_page_config(
     page_title="QQQ Research",
     layout="centered",
@@ -13,21 +20,21 @@ st.set_page_config(
 
 # Page header
 st.title("Research Assistant")
-st.caption("Search and retrieve research papers from arXiv.")
+st.caption("Ask a research question; we find arXiv papers and pull out the evidence.")
 
 st.divider()
 
 # Search form
 with st.form("search_form"):
     query = st.text_input(
-        "Search arXiv",
-        placeholder="Enter a research topic or question",
+        "Ask a research question",
+        placeholder="e.g. How does LoRA reduce training memory compared to full fine-tuning?",
     )
 
     col1, col2 = st.columns([1, 3], vertical_alignment="bottom")
 
     with col1:
-        max_results = st.number_input(
+        max_papers = st.number_input(
             "Max papers",
             min_value=1,
             max_value=20,
@@ -37,49 +44,79 @@ with st.form("search_form"):
 
     with col2:
         submitted = st.form_submit_button(
-            "Search papers",
+            "Ask",
             use_container_width=True,
             type="primary",
         )
 
 # Store previous results
-if "search_response" not in st.session_state:
-    st.session_state.search_response = None
+if "ask_response" not in st.session_state:
+    st.session_state.ask_response = None
 
-# Search
+# Ask
 if submitted:
     if not query.strip():
-        st.warning("Please enter a search query.")
+        st.warning("Please enter a research question.")
     else:
-        st.session_state.search_response = None
+        st.session_state.ask_response = None
 
-        with st.spinner("Searching arXiv and downloading papers..."):
+        with st.spinner("Distilling your question, fetching and reading papers..."):
             try:
                 response = httpx.post(
-                    f"{API_BASE_URL}/api/search",
+                    f"{API_BASE_URL}/api/ask",
                     json={
                         "query": query,
-                        "max_results": max_results,
+                        "max_papers": max_papers,
                     },
                     timeout=700.0,
                 )
 
                 response.raise_for_status()
-                st.session_state.search_response = response.json()
+                st.session_state.ask_response = response.json()
 
+            except httpx.HTTPStatusError as error:
+                try:
+                    detail = error.response.json().get("detail", str(error))
+                except ValueError:
+                    detail = str(error)
+                st.error(f"Request failed: {detail}")
             except httpx.HTTPError as error:
-                st.error(f"Search failed: {error}")
+                st.error(f"Request failed: {error}")
 
-# Results
-data = st.session_state.search_response
 
-if data is not None:
-    papers = data["papers"]
+def pdf_link(document_id: str, page: int | None = None) -> str:
+    url = f"{API_BASE_URL}/api/documents/{document_id}/pdf"
+    return f"{url}#page={page}" if page else url
 
-    st.subheader(f"Results ({len(papers)})")
+
+def render_evidence(evidence: list[dict]) -> None:
+    st.subheader(f"Evidence ({len(evidence)})")
+
+    if not evidence:
+        st.info("No evidence retrieved from the processed papers.")
+
+    for item in evidence:
+        pages = item["page_nums"]
+        first_page = pages[0] if pages else None
+        page_text = f"p. {', '.join(map(str, pages))}" if pages else "page unknown"
+
+        with st.container(border=True):
+            st.markdown(f"**[{item['source_id']}]** {item['content']}")
+            st.caption(
+                f"{item['title'] or item['arxiv_id']} · {page_text} · "
+                f"similarity {item['similarity']:.2f}"
+            )
+            st.link_button(
+                f"Open PDF at {page_text}" if first_page else "Open PDF",
+                pdf_link(item["document_id"], first_page),
+            )
+
+
+def render_papers(papers: list[dict]) -> None:
+    st.subheader(f"Papers ({len(papers)})")
 
     if not papers:
-        st.info("No papers found. Try a different search.")
+        st.info("No papers found. Try a different question.")
 
     for paper in papers:
         with st.container(border=True):
@@ -91,12 +128,13 @@ if data is not None:
                 st.write(paper["abstract"])
 
             if paper["download_status"] in ("downloaded", "cached"):
-                pdf_url = (
-                    f"{API_BASE_URL}/api/documents/"
-                    f"{paper['document_id']}/pdf"
-                )
+                st.link_button("View PDF", pdf_link(paper["document_id"]))
 
-                st.link_button("View PDF", pdf_url)
+                label = INGEST_LABELS[paper["ingest_status"]]
+                if paper["ingest_status"] == "failed":
+                    st.warning(f"{label}: {paper['ingest_error']}")
+                else:
+                    st.caption(label)
 
             else:
                 st.warning("PDF could not be downloaded.")
@@ -104,3 +142,22 @@ if data is not None:
                     "View on arXiv",
                     paper["pdf_url"],
                 )
+
+
+# Results
+data = st.session_state.ask_response
+
+if data is not None:
+    if data["status"] == "needs_reframe":
+        st.info(data["reframe_message"])
+    else:
+        st.markdown(f"**Question:** {data['distilled_question']}")
+
+        with st.expander("Search queries used"):
+            for planned in data["queries"]:
+                st.markdown(f"- {planned['search_term']}: `{planned['arxiv_query']}`")
+
+        if data["papers"]:
+            render_evidence(data["evidence"])
+
+        render_papers(data["papers"])

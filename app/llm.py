@@ -81,10 +81,13 @@ def _to_schema(result: Any, schema: type[T]) -> T:
 
 
 def get_llm(model: str | None = None, **kwargs: Any) -> StructuredLLM:
-    """Build the default StructuredLLM (temperature 0) from ``QQQ_LLM_MODEL``."""
+    """Build the default StructuredLLM from ``QQQ_LLM_MODEL``.
+
+    No ``temperature`` is sent by default: current Claude models reject it.
+    Pass ``temperature=...`` explicitly for a provider that accepts it.
+    """
     from langchain.chat_models import init_chat_model
 
     model = model or os.getenv("QQQ_LLM_MODEL", DEFAULT_MODEL)
-    kwargs.setdefault("temperature", 0)
     kwargs.setdefault("max_tokens", 1024)
     return StructuredLLM(init_chat_model(model, **kwargs))

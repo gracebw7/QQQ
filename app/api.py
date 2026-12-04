@@ -1,18 +1,37 @@
 
 import re
+from functools import lru_cache
 
-from fastapi import FastAPI, HTTPException
+import psycopg
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
-from app.schemas import SearchRequest, SearchResponse, PaperResult
+from app.schemas import (
+    AskRequest,
+    AskResponse,
+    SearchRequest,
+    SearchResponse,
+    PaperResult,
+)
 from app.search.arxiv_client import search_papers
 from app.documents.download import (
     download_paper,
     CACHE_DIR,
     valid_pdf,
 )
+from app.llm import LLMError, StructuredLLM, get_llm
+from app.pipeline import UpstreamError, run_ask
+
+load_dotenv()
 
 app = FastAPI(title="QQQ Research API")
+
+
+@lru_cache(maxsize=1)
+def get_llm_dep() -> StructuredLLM:
+    """Build the distillation LLM once per process."""
+    return get_llm()
 
 
 @app.get("/health")
@@ -56,6 +75,28 @@ def search(request: SearchRequest):
         query=request.query,
         papers=results,
     )
+
+
+@app.post("/api/ask", response_model=AskResponse)
+def ask(request: AskRequest, llm: StructuredLLM = Depends(get_llm_dep)):
+    """Distill the question, fetch and ingest papers, and return top-k evidence."""
+    try:
+        return run_ask(request, llm)
+    except LLMError:
+        raise HTTPException(
+            status_code=502,
+            detail="Question distillation is unavailable right now.",
+        )
+    except UpstreamError:
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to search arXiv right now."
+        )
+    except psycopg.OperationalError:
+        raise HTTPException(
+            status_code=503,
+            detail="The vector store is unavailable. Is Postgres running?",
+        )
 
 
 @app.get("/api/documents/{document_id}/pdf")

@@ -144,13 +144,14 @@ def test_max_attempts_must_be_positive():
         StructuredLLM(fake_model(), max_attempts=0)
 
 
-def test_get_llm_uses_env_model_and_deterministic_settings(monkeypatch):
+def test_get_llm_uses_env_model_without_temperature(monkeypatch):
+    """Current Claude models reject `temperature`, so it is not sent by default."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setenv("QQQ_LLM_MODEL", "anthropic:claude-test-model")
     llm = get_llm()
     assert isinstance(llm, StructuredLLM)
     assert llm.chat_model.model == "claude-test-model"
-    assert llm.chat_model.temperature == 0
+    assert llm.chat_model.temperature is None
 
 
 def test_get_llm_explicit_model_overrides_env(monkeypatch):

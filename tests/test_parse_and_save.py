@@ -197,3 +197,28 @@ def test_search_returns_exact_chunk_text_and_overlapping_pages(vector_module):
     assert "c.content" in query and "d.content" not in query
     assert "p.start_line <= c.end_line AND p.end_line >= c.start_line" in query
     assert "headings" not in query and params[1:3] == (10, 10)
+
+
+def test_search_can_be_limited_to_several_documents(vector_module):
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = []
+    vector_module.search_chunks(conn, [0.1] * 384, limit=4, document_ids=(3, 5))
+    query, params = conn.execute.call_args.args
+    assert "c.document_id = ANY(" in query
+    assert params[3:5] == ([3, 5], [3, 5]) and params[-1] == 4
+
+
+def test_search_with_no_documents_returns_nothing(vector_module):
+    conn = MagicMock()
+    assert vector_module.search_chunks(conn, [0.1] * 384, document_ids=[]) == []
+    conn.execute.assert_not_called()
+
+
+def test_get_document_id_selects_only_the_id(vector_module):
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = {"id": 7}
+    assert vector_module.get_document_id(conn, "arxiv:1") == 7
+    query, params = conn.execute.call_args.args
+    assert "SELECT id FROM documents" in query and params == ("arxiv:1",)
+    conn.execute.return_value.fetchone.return_value = None
+    assert vector_module.get_document_id(conn, "arxiv:2") is None

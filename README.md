@@ -18,11 +18,22 @@ When the user asks a question:
 
 ## Setup and run
 
-Install `uv`, then open a terminal in the `QQQ` project folder.
+Install `uv` and Docker, then open a terminal in the `QQQ` project folder.
+
+Create a `.env` file in the project folder (the backend loads it automatically):
+
+```text
+POSTGRES_PASSWORD=choose-a-password
+ANTHROPIC_API_KEY=your-key            # used for question distillation and search planning
+# QQQ_LLM_MODEL=anthropic:claude-haiku-5-5   (optional; any LangChain init_chat_model string)
+```
 
 ```powershell
 # Install project dependencies (creates .venv automatically)
 uv sync
+
+# Start Postgres + pgvector (reads POSTGRES_PASSWORD from .env)
+docker compose --env-file .env -f app/vector_store/compose.yaml up -d
 
 # Start the backend
 uv run --with uvicorn uvicorn app.api:app --reload
@@ -36,6 +47,12 @@ uv run streamlit run main.py
 
 Open http://localhost:8501 to use the app. Keep both terminals running.
 Searches and PDF downloads require internet access.
+
+When you ask a question, the backend distills it, plans arXiv queries, downloads up to
+"Max papers" PDFs, converts them to Markdown, stores the embedded chunks in Postgres, and
+returns the most relevant evidence chunks with links to their PDF pages. The first request
+downloads the MiniLM embedding model, so it is slower than later ones.
+See [app/README.md](app/README.md) for the endpoint details.
 
 ```powershell
 # Run tests (includes live arXiv requests)

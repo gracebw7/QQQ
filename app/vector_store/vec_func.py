@@ -7,7 +7,6 @@ from markdown_it import MarkdownIt
 import psycopg
 from psycopg.rows import dict_row
 from pydantic import TypeAdapter
-from sentence_transformers import SentenceTransformer
 
 from app import vector_schemas as db
 
@@ -61,10 +60,22 @@ def chunk_paragraph(paragraph: ParseParagraph, sentences_per_chunk: int = 3) -> 
     return chunks
 
 
+@lru_cache(maxsize=1)
+def _embedding_model():
+    # Imported here so the API starts without loading torch; loaded once per process.
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+
+
 def embed_chunk(chunks: list[str]):
-    model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
     # MiniLM cuts off text past 256 word pieces, so very long chunks may lose some context.
-    return model.encode(chunks, normalize_embeddings=True)
+    return _embedding_model().encode(chunks, normalize_embeddings=True)
+
+
+def embed_query(text: str) -> list[float]:
+    """Embed a question with the same model and normalization as stored chunks."""
+    return embed_chunk([text])[0].tolist()
 
 
 def parse_and_save(markdown: str, external_id: str, title: str | None = None,
@@ -145,6 +156,14 @@ def get_document(conn, external_id: str) -> db.Document | None:
     return db.Document.model_validate(row) if row else None
 
 
+def get_document_id(conn, external_id: str) -> int | None:
+    """Return a document's database ID without loading its content."""
+    row = conn.execute(
+        "SELECT id FROM documents WHERE external_id = %s", (external_id,)
+    ).fetchone()
+    return row["id"] if row else None
+
+
 def insert_chunk(conn, chunk: db.ChunkCreate) -> int:
     values = chunk.model_dump()
     values["embedding"] = str(chunk.embedding)
@@ -179,13 +198,22 @@ def get_page_lines(conn, document_id: int, start_line: int, end_line: int) -> li
 
 
 def search_chunks(conn, embedding: db.Embedding, limit: int = 6,
-                  document_id: int | None = None) -> list[dict]:
-    """Return nearest chunks with their exact text, source lines, and PDF pages."""
+                  document_id: int | None = None,
+                  document_ids: list[int] | None = None) -> list[dict]:
+    """Return nearest chunks with their exact text, source lines, and PDF pages.
+
+    ``document_id`` restricts the search to one document and ``document_ids``
+    to a set of documents; both may be combined.
+    """
     vector = TypeAdapter(db.Embedding).validate_python(embedding)
     if not any(vector):
         raise ValueError("Cosine search requires a nonzero embedding")
     if limit < 1:
         raise ValueError("limit must be at least 1")
+    if document_ids is not None:
+        document_ids = list(document_ids)
+        if not document_ids:
+            return []
     return conn.execute(
         """SELECT c.id AS chunk_id, c.document_id, c.start_line, c.end_line,
                   c.content, d.external_id, d.title, d.source,
@@ -196,7 +224,9 @@ def search_chunks(conn, embedding: db.Embedding, limit: int = 6,
                   1 - (c.embedding <=> %s::vector) AS similarity
            FROM chunks c JOIN documents d ON d.id = c.document_id
            WHERE (%s::integer IS NULL OR c.document_id = %s)
+             AND (%s::integer[] IS NULL OR c.document_id = ANY(%s::integer[]))
            ORDER BY c.embedding <=> %s::vector
            LIMIT %s""",
-        (str(vector), document_id, document_id, str(vector), limit),
+        (str(vector), document_id, document_id, document_ids, document_ids,
+         str(vector), limit),
     ).fetchall()

@@ -98,3 +98,46 @@ class SearchPlan(BaseModel):
         "", description="Filled in by the application; the model may leave it empty."
     )
     queries: list[SearchQuery] = Field(min_length=1)
+
+
+class AskRequest(BaseModel):
+    """A user question for the full distill -> search -> ingest -> retrieve pipeline.
+
+    Empty and over-long questions are not rejected here: the router answers them
+    with a reframe message so the user sees why.
+    """
+
+    query: str
+    max_papers: int = Field(default=5, ge=1, le=20)
+    top_k: int = Field(default=6, ge=1, le=20)
+
+
+class IngestedPaper(PaperResult):
+    # ingested: newly added to the vector store; cached: already stored;
+    # failed: conversion or storage failed; skipped: no PDF to process.
+    ingest_status: Literal["ingested", "cached", "failed", "skipped"]
+    ingest_error: str | None = None
+
+
+class Evidence(BaseModel):
+    """One retrieved chunk, labelled S1..Sk from most to least similar."""
+
+    source_id: str
+    document_id: str
+    arxiv_id: str
+    title: str | None
+    content: str
+    start_line: int
+    end_line: int
+    page_nums: list[int]
+    similarity: float
+
+
+class AskResponse(BaseModel):
+    status: Literal["ok", "needs_reframe"]
+    query: str
+    distilled_question: str | None = None
+    reframe_message: str | None = None
+    queries: list[SearchQuery] = []
+    papers: list[IngestedPaper] = []
+    evidence: list[Evidence] = []
