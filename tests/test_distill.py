@@ -146,7 +146,7 @@ def test_llm_error_propagates():
 # --- live model (opt-in) ----------------------------------------------------
 
 live = pytest.mark.skipif(
-    not os.getenv("ANTHROPIC_API_KEY"), reason="ANTHROPIC_API_KEY not set"
+    not os.getenv("TINKER_API_KEY"), reason="TINKER_API_KEY not set"
 )
 
 
