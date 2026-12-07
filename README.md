@@ -24,8 +24,8 @@ Create a `.env` file in the project folder (the backend loads it automatically):
 
 ```text
 POSTGRES_PASSWORD=choose-a-password
-ANTHROPIC_API_KEY=your-key            # used for question distillation and search planning
-# QQQ_LLM_MODEL=anthropic:claude-haiku-5-5   (optional; any LangChain init_chat_model string)
+TINKER_API_KEY=your-key               # Tinker-hosted Qwen models, used for question distillation and search planning
+# QQQ_LLM_MODEL=Qwen/Qwen3.5-9B       (optional; a Tinker model ID or a tinker://.../sampler_weights/... checkpoint)
 ```
 
 ```powershell

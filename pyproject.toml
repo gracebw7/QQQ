@@ -10,7 +10,6 @@ dependencies = [
     "httpx>=0.28.1",
     "markdown-it-py>=4.2.0",
     "langchain>=1.4.9",
-    "langchain-anthropic>=1.7.10",
     "pgvector>=0.5.1",
     "psycopg[binary]>=3.3.6",
     "pydantic>=2.14.2",
@@ -22,6 +21,7 @@ dependencies = [
     "spacy>=3.8.18",
     "streamlit[pdf]>=1.66.1",
     "datasets>=5.2.0",
+    "langchain-openai>=1.8.7",
 ]
 
 [project.optional-dependencies]

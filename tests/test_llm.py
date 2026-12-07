@@ -10,7 +10,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from app.llm import LLMError, StructuredLLM, get_llm
+from app.llm import TINKER_BASE_URL, LLMError, StructuredLLM, get_llm
 from app.schemas import RouterDecision, RouterStatus
 
 
@@ -144,17 +144,35 @@ def test_max_attempts_must_be_positive():
         StructuredLLM(fake_model(), max_attempts=0)
 
 
-def test_get_llm_uses_env_model_without_temperature(monkeypatch):
-    """Current Claude models reject `temperature`, so it is not sent by default."""
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setenv("QQQ_LLM_MODEL", "anthropic:claude-test-model")
+def test_get_llm_targets_tinker_with_env_model(monkeypatch):
+    monkeypatch.setenv("TINKER_API_KEY", "test-key")
+    monkeypatch.setenv("QQQ_LLM_MODEL", "Qwen/Qwen-test")
+    monkeypatch.delenv("TINKER_BASE_URL", raising=False)
     llm = get_llm()
     assert isinstance(llm, StructuredLLM)
-    assert llm.chat_model.model == "claude-test-model"
-    assert llm.chat_model.temperature is None
+    assert llm.chat_model.model_name == "Qwen/Qwen-test"
+    assert llm.chat_model.openai_api_base == TINKER_BASE_URL
+    assert llm.chat_model.openai_api_key.get_secret_value() == "test-key"
+    # Tinker ignores response_format, so structured output must use tool calling.
+    assert llm.structured_method == "function_calling"
 
 
 def test_get_llm_explicit_model_overrides_env(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setenv("QQQ_LLM_MODEL", "anthropic:claude-from-env")
-    assert get_llm("anthropic:claude-explicit").chat_model.model == "claude-explicit"
+    monkeypatch.setenv("TINKER_API_KEY", "test-key")
+    monkeypatch.setenv("QQQ_LLM_MODEL", "Qwen/from-env")
+    assert get_llm("tinker://run/sampler_weights/000080").chat_model.model_name == (
+        "tinker://run/sampler_weights/000080"
+    )
+
+
+def test_structured_method_is_forwarded():
+    seen = {}
+
+    class Recording(FakeToolChatModel):
+        def with_structured_output(self, schema, **kwargs):
+            seen.update(kwargs)
+            return super().with_structured_output(schema, include_raw=True)
+
+    model = Recording(messages=iter([tool_reply(DISTILLED)]), calls=[])
+    generate(StructuredLLM(model, structured_method="function_calling"))
+    assert seen["method"] == "function_calling"
