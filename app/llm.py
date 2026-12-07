@@ -60,7 +60,12 @@ class StructuredLLM:
         for attempt in range(1, self.max_attempts + 1):
             try:
                 result = runnable.invoke(messages)
-            except Exception as exc:  # network/auth/rate limit; the client already retries
+            except Exception as exc:
+                logger.exception(
+                    "LLM call failed for schema %s. Response body: %r",
+                    schema.__name__,
+                    getattr(exc, "body", None),
+                )
                 raise LLMError(f"LLM call failed: {exc}") from exc
 
             try:
@@ -104,7 +109,7 @@ def get_llm(model: str | None = None, **kwargs: Any) -> StructuredLLM:
     model = model or os.getenv("QQQ_LLM_MODEL", DEFAULT_MODEL)
     kwargs.setdefault("base_url", os.getenv("TINKER_BASE_URL", TINKER_BASE_URL))
     kwargs.setdefault("api_key", os.getenv("TINKER_API_KEY"))
-    kwargs.setdefault("max_tokens", 1024)
+    kwargs.setdefault("max_tokens", 4096)
     return StructuredLLM(
         ChatOpenAI(model=model, **kwargs), structured_method="function_calling"
     )

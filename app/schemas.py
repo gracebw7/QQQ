@@ -133,6 +133,16 @@ class Evidence(BaseModel):
     similarity: float
 
 
+class AnswerClaim(BaseModel):
+    text: str
+    citations: list[str]
+
+
+class GroundedAnswer(BaseModel):
+    decision: Literal["answer", "abstain"]
+    claims: list[AnswerClaim] = Field(default_factory=list)
+
+
 class AskResponse(BaseModel):
     status: Literal["ok", "needs_reframe"]
     query: str
@@ -141,3 +151,4 @@ class AskResponse(BaseModel):
     queries: list[SearchQuery] = []
     papers: list[IngestedPaper] = []
     evidence: list[Evidence] = []
+    answer: GroundedAnswer | None = None

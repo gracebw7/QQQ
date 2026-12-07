@@ -76,3 +76,18 @@ curl http://127.0.0.1:8000/api/documents/1706.03762v7/pdf -o paper.pdf
 Replace the ID with a `document_id` returned by the search endpoint.
 
 Downloaded PDFs are stored in `data/raw/`. Each search result includes a download status: `downloaded`, `cached`, or `failed`.
+## Serve answers from a Tinker checkpoint
+
+In the backend's `.env`, set `TINKER_API_KEY` to a key with access to the checkpoint and set `TINKER_ANSWER_CHECKPOINT` to the `tinker://.../sampler_weights/...` identifier. The completed QASPER run saved this sampler:
+
+```dotenv
+TINKER_ANSWER_CHECKPOINT=tinker://25533995-0bbd-55c5-85ea-24af12df6e1a:train:0/sampler_weights/final
+```
+
+Start the backend from the repository root with the Tinker dependency enabled:
+
+```powershell
+uv run --extra post-training --with uvicorn uvicorn app.api:app --reload
+```
+
+`POST /api/ask` retrieves evidence and sends it to the checkpoint for one answer. The response includes cited claims using the same `S1`, `S2`, etc. labels as the evidence, or an abstention. Streamlit displays the result above the evidence. Leave `TINKER_ANSWER_CHECKPOINT` empty to use evidence retrieval alone. The existing question-routing, search, and vector-store configuration is still required. Serving uses live evidence and the backend's key. Benchmark inputs, Qwen grading, and local training runs are only used by the offline evaluation workflow.

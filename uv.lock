@@ -347,7 +347,6 @@ version = "13.4.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cuda-pathfinder", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
-    { name = "cuda-pathfinder", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d7/38/87909f62598d02d9e5c536326aed1755f6bfa190285507b962bb601e0005/cuda_bindings-13.4.4-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b346bfe1dda49537537c06cc4727b2210d949d8aee883cb591bca46581629d00", size = 6488222, upload-time = "2026-10-14T12:35:20.703Z" },
@@ -2560,12 +2559,12 @@ dependencies = [
     { name = "sentence-transformers" },
     { name = "spacy" },
     { name = "streamlit", extra = ["pdf"] },
+    { name = "tinker" },
 ]
 
 [package.optional-dependencies]
 post-training = [
     { name = "rouge-score" },
-    { name = "tinker" },
 ]
 
 [package.metadata]
@@ -2588,7 +2587,7 @@ requires-dist = [
     { name = "sentence-transformers", specifier = ">=6.2.0" },
     { name = "spacy", specifier = ">=3.8.18" },
     { name = "streamlit", extras = ["pdf"], specifier = ">=1.66.1" },
-    { name = "tinker", marker = "extra == 'post-training'", specifier = ">=0.41.0" },
+    { name = "tinker", specifier = ">=0.41.0" },
 ]
 provides-extras = ["post-training"]
 
@@ -3429,6 +3428,36 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/4e/f6/80760e98a08e6649d2d68afb6035af713121dfb615acce8c4f73810ec438/tiktoken-0.14.0-cp315-cp315t-musllinux_1_2_aarch64.whl", hash = "sha256:86f66c85e796f5d05d5c4a60ec1d40cbfebc47a32464053528c797163fa9ab89", size = 1251479, upload-time = "2026-08-17T19:49:36.419Z" },
     { url = "https://files.pythonhosted.org/packages/c5/84/50966fb6918a0fb9b32721277e5342bf729a2d74350074d662fbedf9772e/tiktoken-0.14.0-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:149d97453c4c98c04b081d64a85e635921269b532710d6faf81e9e82b790e7d3", size = 1316673, upload-time = "2026-08-17T19:49:37.756Z" },
     { url = "https://files.pythonhosted.org/packages/35/5e/9b01afd037bfa22a0033963fa091e0f75b6fb15cd85bffb42ff86e697323/tiktoken-0.14.0-cp315-cp315t-win_amd64.whl", hash = "sha256:561e7580f84a79859af1ef6f676968e9030fcc3fe195700b15235bca64f009c9", size = 987929, upload-time = "2026-08-17T19:49:38.947Z" },
+]
+
+[[package]]
+name = "tinker"
+version = "0.41.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "click" },
+    { name = "distro" },
+    { name = "httpx", extra = ["http2"] },
+    { name = "numpy" },
+    { name = "orjson" },
+    { name = "protobuf" },
+    { name = "pydantic" },
+    { name = "pyqwest" },
+    { name = "rich" },
+    { name = "sniffio" },
+    { name = "tiktoken" },
+    { name = "transformers" },
+    { name = "typing-extensions" },
+    { name = "zstandard" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b1/e6/08a8c876502b36879efbd3af5b358da2f977a90df07d7b817a0e5e8108c1/tinker-0.41.0.tar.gz", hash = "sha256:a1c1eefe658e13b59f55dbe04e159eb0118c159e7af57dea52ce00f151339b1b", size = 267091 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/35/7c/4c179e151aded6ba3bf7d678eb676b9d0cdcddb06408261167bcc46e4ee6/tinker-0.41.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:323944e1546711c857a553b8c470bdf5ada304daff045d47357b8ac9d6f82e98", size = 504532 },
+    { url = "https://files.pythonhosted.org/packages/ed/11/8b2920210576870e972d6b9d1e2d7887f77dfbe6bf0726b54c9647a1640d/tinker-0.41.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:ee6561cbd5fdc691d5625269a483f632fd31e01eb12a4826b053c73301730380", size = 502054 },
+    { url = "https://files.pythonhosted.org/packages/84/29/9f47c3d4e5e76ea143612f2c5e2c1ee76bee124c40dd60495ea3d4ea6c6e/tinker-0.41.0-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:c178f703f145ad6b9a6233af343d1be66e7314509b1f6d3ee9394f65dc40db26", size = 516083 },
+    { url = "https://files.pythonhosted.org/packages/7a/e5/0774a467ab55aa203a3e6b701d80af0b7fc95030c3e6e4abc32a58c175c9/tinker-0.41.0-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:7fcfe668176612469863fde02c0a42dacd17fd720caae9648e4dcc67ca7949b8", size = 533595 },
+    { url = "https://files.pythonhosted.org/packages/04/ae/6b82345a20dcf29aba16053dc4393ff78573035967866346c85c097f132a/tinker-0.41.0-cp311-abi3-win_amd64.whl", hash = "sha256:e1bdf4da25a7a76402eff0b51abba8a7188f68f8e7e7889ef2e4f53f6234f95c", size = 425814 },
 ]
 
 [[package]]

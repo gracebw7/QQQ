@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+from app.answer import answer_from_evidence
 from app.distill import distill_question, plan_searches
 from app.documents.download import download_paper
 from app.documents.ingest import ingest_paper
@@ -126,11 +127,13 @@ def run_ask(request: AskRequest, llm: StructuredLLM) -> AskResponse:
         if vector_id is not None:
             stored[vector_id] = paper
 
+    evidence = retrieve_evidence(question, stored, request.top_k)
     return AskResponse(
         status="ok",
         query=request.query,
         distilled_question=question,
         queries=plan.queries,
         papers=results,
-        evidence=retrieve_evidence(question, stored, request.top_k),
+        evidence=evidence,
+        answer=answer_from_evidence(question, evidence),
     )

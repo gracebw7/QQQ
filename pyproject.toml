@@ -22,7 +22,8 @@ dependencies = [
     "streamlit[pdf]>=1.66.1",
     "datasets>=5.2.0",
     "langchain-openai>=1.8.7",
+    "tinker>=0.41.0",
 ]
 
 [project.optional-dependencies]
-post-training = ["tinker>=0.41.0", "rouge-score>=0.1.2"]
+post-training = ["rouge-score>=0.1.2"]

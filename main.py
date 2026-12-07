@@ -153,6 +153,16 @@ if data is not None:
     else:
         st.markdown(f"**Question:** {data['distilled_question']}")
 
+        answer = data.get("answer")
+        if answer:
+            if answer["decision"] == "abstain":
+                st.info("The answer model found insufficient evidence to answer.")
+            else:
+                st.subheader("Answer")
+                for claim in answer["claims"]:
+                    sources = " ".join(f"[{source}]" for source in claim["citations"])
+                    st.text(f"{claim['text']} {sources}")
+
         with st.expander("Search queries used"):
             for planned in data["queries"]:
                 st.markdown(f"- {planned['search_term']}: `{planned['arxiv_query']}`")

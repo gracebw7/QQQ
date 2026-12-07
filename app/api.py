@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
+from app.answer import AnswerModelError
 from app.schemas import (
     AskRequest,
     AskResponse,
@@ -79,14 +80,17 @@ def search(request: SearchRequest):
 
 @app.post("/api/ask", response_model=AskResponse)
 def ask(request: AskRequest, llm: StructuredLLM = Depends(get_llm_dep)):
-    """Distill the question, fetch and ingest papers, and return top-k evidence."""
+    """Retrieve evidence and generate a cited answer when a checkpoint is configured."""
     try:
         return run_ask(request, llm)
-    except LLMError:
+    except AnswerModelError as exc:
+        raise HTTPException(status_code=502, detail="The answer model is unavailable right now.") from exc
+    except LLMError as exc:
+        print(f"LLMError: {exc}")
         raise HTTPException(
             status_code=502,
-            detail="Question distillation is unavailable right now.",
-        )
+            detail=str(exc)
+        ) from exc
     except UpstreamError:
         raise HTTPException(
             status_code=502,
