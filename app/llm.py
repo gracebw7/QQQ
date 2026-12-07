@@ -5,7 +5,8 @@ one user message and returns an instance of ``schema`` (a Pydantic model).
 
 The provider is chosen with ``QQQ_LLM_MODEL`` (any ``init_chat_model`` string,
 e.g. ``"anthropic:claude-haiku-5-5"``). Other providers need their LangChain
-integration package installed (e.g. ``langchain-openai``).
+integration package installed (e.g. ``langchain-openai``). Local models run through
+Ollama, e.g. ``"ollama:qwen3:8b"`` (needs ``ollama serve`` and ``ollama pull qwen3:8b``).
 """
 
 from __future__ import annotations
@@ -86,5 +87,11 @@ def get_llm(model: str | None = None, **kwargs: Any) -> StructuredLLM:
 
     model = model or os.getenv("QQQ_LLM_MODEL", DEFAULT_MODEL)
     kwargs.setdefault("temperature", 0)
-    kwargs.setdefault("max_tokens", 1024)
+    if model.startswith("ollama:"):
+        # Ollama ignores max_tokens (its cap is num_predict), and thinking models such
+        # as Qwen3 add a long hidden reasoning pass to every call, so turn it off.
+        kwargs.setdefault("num_predict", kwargs.pop("max_tokens", 1024))
+        kwargs.setdefault("reasoning", False)
+    else:
+        kwargs.setdefault("max_tokens", 1024)
     return StructuredLLM(init_chat_model(model, **kwargs))

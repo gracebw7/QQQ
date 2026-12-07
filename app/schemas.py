@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class SearchRequest(BaseModel):
@@ -98,3 +98,101 @@ class SearchPlan(BaseModel):
         "", description="Filled in by the application; the model may leave it empty."
     )
     queries: list[SearchQuery] = Field(min_length=1)
+
+
+# --- Answer provider model -------------------------------------------------
+
+ABSTENTION_MESSAGE = "Unable to find an answer in desired database documents."
+
+
+class Claim(BaseModel):
+    """One statement in an answer, backed by one or more evidence sources."""
+
+    text: str = Field(description="One short statement supported only by the cited evidence.")
+    citations: list[str] = Field(
+        min_length=1,
+        description='Evidence source IDs that support the statement, e.g. ["S1", "S3"].',
+    )
+
+    @field_validator("text")
+    @classmethod
+    def _text_not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("claim text must not be blank")
+        return v
+
+    @field_validator("citations")
+    @classmethod
+    def _strip_citations(cls, v: list[str]) -> list[str]:
+        return [c.strip() for c in v if c.strip()]
+
+
+class AnswerTarget(BaseModel):
+    """Answer model output. Mirrors the ``target`` field of the training dataset."""
+
+    # The schema shown to the model lists every field as required, so constrained
+    # decoders (e.g. Ollama) cannot answer without writing `claims`; Python code can
+    # still rely on the defaults.
+    model_config = ConfigDict(
+        json_schema_mode_override="serialization",
+        json_schema_serialization_defaults_required=True,
+    )
+
+    status: Literal["answered", "abstained"]
+    claims: list[Claim] = Field(
+        default_factory=list, description="The answer as short claims. Empty when abstaining."
+    )
+    abstention_message: str | None = Field(
+        None, description=f'Exactly "{ABSTENTION_MESSAGE}" when abstaining, otherwise null.'
+    )
+
+    @model_validator(mode="after")
+    def _check_status(self) -> "AnswerTarget":
+        if self.status == "answered":
+            if not self.claims:
+                raise ValueError("an answered response needs at least one claim")
+            self.abstention_message = None
+        else:
+            self.claims = []
+            self.abstention_message = ABSTENTION_MESSAGE
+        return self
+
+
+class AskRequest(BaseModel):
+    question: str
+
+    @field_validator("question")
+    @classmethod
+    def question_must_not_be_empty(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Question must not be empty")
+        return value
+
+
+class CitationSource(BaseModel):
+    """One retrieved evidence passage shown to the answer model as ``source_id``."""
+
+    source_id: str
+    chunk_id: int
+    # Cached PDF ID for /api/documents/{document_id}/...; None when no PDF is available.
+    document_id: str | None = None
+    title: str | None = None
+    text: str
+    similarity: float
+    # 1-based PDF page containing the passage, when known.
+    page_num: int | None = None
+    # True when the passage was found in the PDF's text, so the viewer can highlight it.
+    highlighted: bool = False
+
+
+class AskResponse(BaseModel):
+    status: Literal["answered", "abstained", "needs_reframe"]
+    question: str
+    distilled_question: str | None = None
+    # Reframe request or abstention statement; None when answered.
+    message: str | None = None
+    claims: list[Claim] = Field(default_factory=list)
+    sources: list[CitationSource] = Field(default_factory=list)
+    papers: list[PaperResult] = Field(default_factory=list)

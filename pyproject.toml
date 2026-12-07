@@ -22,4 +22,5 @@ dependencies = [
     "spacy>=3.8.18",
     "streamlit[pdf]>=1.66.1",
     "datasets>=5.2.0",
+    "langchain-ollama>=1.2.0",
 ]

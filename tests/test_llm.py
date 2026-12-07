@@ -157,3 +157,19 @@ def test_get_llm_explicit_model_overrides_env(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setenv("QQQ_LLM_MODEL", "anthropic:claude-from-env")
     assert get_llm("anthropic:claude-explicit").chat_model.model == "claude-explicit"
+
+
+def test_get_llm_ollama_caps_output_and_disables_thinking(monkeypatch):
+    """Ollama names the output cap num_predict; Qwen3-style thinking is turned off."""
+    monkeypatch.delenv("QQQ_LLM_MODEL", raising=False)
+    model = get_llm("ollama:qwen3:8b").chat_model
+    assert model.model == "qwen3:8b"
+    assert model.temperature == 0
+    assert model.num_predict == 1024
+    assert model.reasoning is False
+
+
+def test_get_llm_ollama_keeps_explicit_settings():
+    model = get_llm("ollama:qwen3:8b", max_tokens=256, reasoning=True).chat_model
+    assert model.num_predict == 256
+    assert model.reasoning is True

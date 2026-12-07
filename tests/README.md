@@ -23,8 +23,11 @@ application code will fail until that code is implemented.
 | `test_schemas.py` | Input validation, result limits, and response models. |
 | `test_arxiv_client.py` | Mocked searches, metadata, deduplication, and upstream errors. |
 | `test_download.py` | Mocked PDF downloads, caching, size limits, failures, and URL validation. |
-| `test_api.py` | Health, search, and cached-PDF endpoints, including error responses. |
-| `test_ui.py` | Search controls, results, errors, links, and session persistence. |
+| `test_api.py` | Health, ask, search, cached-PDF, and highlighted page endpoints, including error responses. |
+| `test_ui.py` | Ask form, cited answers, citation viewer, abstention and reframe messages, errors, and session persistence. |
+| `test_answer.py` | Answer model input format, citation enforcement, and abstention. |
+| `test_highlight.py` | Locating cited passages in PDFs, highlight annotations, and page images. |
+| `test_pipeline.py` | Question pipeline wiring: routing, search, indexing, retrieval, and answering. |
 | `test_arxiv_integration.py` | Real arXiv API calls, application search, PDF downloading, and cache reuse. |
 | `conftest.py` | Shared fixtures and network blocking for unit tests. |
 | `fixtures/paper.json` | Sample paper metadata for offline tests. |
