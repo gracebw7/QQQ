@@ -2,6 +2,8 @@
 
 from unittest.mock import Mock
 
+import psycopg
+import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
@@ -188,3 +190,91 @@ def test_pdf_endpoint_rejects_missing_or_unsafe_paths(api_setup, identifier, tmp
     client, _, _ = api_setup
     (tmp_path.parent / "outside.pdf").write_bytes(pdf_bytes)
     assert client.get(f"/api/documents/{identifier}/pdf").status_code == 404
+
+
+# --- Citation highlighting ----------------------------------------------------
+
+PASSAGE = "LoRA reduces the number of trainable parameters by 10,000 times."
+
+
+@pytest.fixture
+def cited_pdf(tmp_path, document_id):
+    """A cached two-page PDF whose second page contains PASSAGE."""
+    document = pymupdf.open()
+    document.new_page().insert_text((72, 72), "Title page.")
+    document.new_page().insert_textbox(pymupdf.Rect(72, 72, 400, 400), f"Intro. {PASSAGE} Outro.")
+    document.save(tmp_path / f"{document_id}.pdf")
+    document.close()
+    return tmp_path / f"{document_id}.pdf"
+
+
+@pytest.fixture
+def chunk_lookup(monkeypatch, document_id):
+    from app import api
+
+    fake = Mock(return_value={
+        "chunk_id": 5, "external_id": f"arxiv:{document_id}", "content": PASSAGE, "page_nums": [2],
+    })
+    monkeypatch.setattr(api, "load_chunk", fake)
+    return fake
+
+
+def highlight_count(pdf_bytes):
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:
+        return sum(1 for page in document for annot in page.annots() if annot.type[1] == "Highlight")
+
+
+def test_pdf_with_chunk_highlights_cited_passage(api_setup, cited_pdf, chunk_lookup, document_id):
+    client, _, _ = api_setup
+    response = client.get(f"/api/documents/{document_id}/pdf", params={"chunk_id": 5})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/pdf")
+    assert "inline" in response.headers["content-disposition"]
+    assert highlight_count(response.content) == 1
+    assert highlight_count(cited_pdf.read_bytes()) == 0
+    chunk_lookup.assert_called_once_with(5)
+
+
+def test_pdf_without_chunk_is_unchanged(api_setup, cited_pdf, chunk_lookup, document_id):
+    client, _, _ = api_setup
+    response = client.get(f"/api/documents/{document_id}/pdf")
+    assert response.content == cited_pdf.read_bytes()
+    chunk_lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("chunk", [None, {"external_id": "arxiv:2301.00001v1", "content": PASSAGE, "page_nums": [1]}])
+def test_pdf_rejects_unknown_or_foreign_chunk(api_setup, cited_pdf, chunk_lookup, document_id, chunk):
+    """A chunk must belong to the requested document."""
+    client, _, _ = api_setup
+    chunk_lookup.return_value = chunk
+    assert client.get(f"/api/documents/{document_id}/pdf", params={"chunk_id": 5}).status_code == 404
+
+
+def test_pdf_rejects_invalid_chunk_id(api_setup, cited_pdf, chunk_lookup, document_id):
+    client, _, _ = api_setup
+    assert client.get(f"/api/documents/{document_id}/pdf", params={"chunk_id": 0}).status_code == 422
+    chunk_lookup.assert_not_called()
+
+
+def test_chunk_lookup_database_failure_returns_503(api_setup, cited_pdf, chunk_lookup, document_id):
+    client, _, _ = api_setup
+    chunk_lookup.side_effect = psycopg.OperationalError("connection refused")
+    response = client.get(f"/api/documents/{document_id}/pages/2", params={"chunk_id": 5})
+    assert response.status_code == 503
+
+
+def test_page_image_renders_with_and_without_highlight(api_setup, cited_pdf, chunk_lookup, document_id):
+    client, _, _ = api_setup
+    plain = client.get(f"/api/documents/{document_id}/pages/2")
+    marked = client.get(f"/api/documents/{document_id}/pages/2", params={"chunk_id": 5})
+    for response in (plain, marked):
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/png"
+        assert response.content.startswith(b"\x89PNG")
+    assert plain.content != marked.content
+
+
+@pytest.mark.parametrize("path", ["2106.09685v2/pages/3", "2106.09685v2/pages/0", "missing/pages/1", "..%2Foutside/pages/1"])
+def test_page_image_rejects_missing_documents_and_pages(api_setup, cited_pdf, path):
+    client, _, _ = api_setup
+    assert client.get(f"/api/documents/{path}").status_code == 404

@@ -197,6 +197,21 @@ def get_page_lines(conn, document_id: int, start_line: int, end_line: int) -> li
     return [db.PageLine.model_validate(row) for row in rows]
 
 
+def get_chunk(conn, chunk_id: int) -> dict | None:
+    """Return one chunk with its source document and overlapping PDF pages."""
+    return conn.execute(
+        """SELECT c.id AS chunk_id, c.document_id, c.start_line, c.end_line,
+                  c.content, d.external_id, d.title, d.source,
+                  ARRAY(SELECT DISTINCT p.page_num FROM page_lines p
+                        WHERE p.document_id = c.document_id
+                          AND p.start_line <= c.end_line AND p.end_line >= c.start_line
+                        ORDER BY p.page_num) AS page_nums
+           FROM chunks c JOIN documents d ON d.id = c.document_id
+           WHERE c.id = %s""",
+        (chunk_id,),
+    ).fetchone()
+
+
 def search_chunks(conn, embedding: db.Embedding, limit: int = 6,
                   document_id: int | None = None,
                   document_ids: list[int] | None = None) -> list[dict]:

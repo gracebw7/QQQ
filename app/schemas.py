@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class SearchRequest(BaseModel):
@@ -123,6 +123,8 @@ class Evidence(BaseModel):
     """One retrieved chunk, labelled S1..Sk from most to least similar."""
 
     source_id: str
+    # Vector-store chunk ID; the viewer endpoints use it to highlight this passage.
+    chunk_id: int
     document_id: str
     arxiv_id: str
     title: str | None
@@ -131,6 +133,10 @@ class Evidence(BaseModel):
     end_line: int
     page_nums: list[int]
     similarity: float
+    # 1-based PDF page where the passage was found (falls back to page_nums[0]).
+    page_num: int | None = None
+    # True when the passage was found in the PDF's text, so the viewer can highlight it.
+    highlighted: bool = False
 
 
 class AnswerClaim(BaseModel):
@@ -141,6 +147,65 @@ class AnswerClaim(BaseModel):
 class GroundedAnswer(BaseModel):
     decision: Literal["answer", "abstain"]
     claims: list[AnswerClaim] = Field(default_factory=list)
+
+
+# --- Fallback answer model (used when no trained checkpoint is configured) -----
+
+ABSTENTION_MESSAGE = "Unable to find an answer in desired database documents."
+
+
+class Claim(BaseModel):
+    """One statement in an answer, backed by one or more evidence sources."""
+
+    text: str = Field(description="One short statement supported only by the cited evidence.")
+    citations: list[str] = Field(
+        min_length=1,
+        description='Evidence source IDs that support the statement, e.g. ["S1", "S3"].',
+    )
+
+    @field_validator("text")
+    @classmethod
+    def _text_not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("claim text must not be blank")
+        return v
+
+    @field_validator("citations")
+    @classmethod
+    def _strip_citations(cls, v: list[str]) -> list[str]:
+        return [c.strip() for c in v if c.strip()]
+
+
+class AnswerTarget(BaseModel):
+    """General-LLM answer output. Mirrors the ``target`` field of the training dataset."""
+
+    # The schema shown to the model lists every field as required, so constrained
+    # decoders (e.g. Ollama) cannot answer without writing `claims`; Python code can
+    # still rely on the defaults.
+    model_config = ConfigDict(
+        json_schema_mode_override="serialization",
+        json_schema_serialization_defaults_required=True,
+    )
+
+    status: Literal["answered", "abstained"]
+    claims: list[Claim] = Field(
+        default_factory=list, description="The answer as short claims. Empty when abstaining."
+    )
+    abstention_message: str | None = Field(
+        None, description=f'Exactly "{ABSTENTION_MESSAGE}" when abstaining, otherwise null.'
+    )
+
+    @model_validator(mode="after")
+    def _check_status(self) -> "AnswerTarget":
+        if self.status == "answered":
+            if not self.claims:
+                raise ValueError("an answered response needs at least one claim")
+            self.abstention_message = None
+        else:
+            self.claims = []
+            self.abstention_message = ABSTENTION_MESSAGE
+        return self
 
 
 class AskResponse(BaseModel):

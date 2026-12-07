@@ -22,7 +22,8 @@ API documentation: http://127.0.0.1:8000/docs
 | `GET /health`                          | Check backend status           |
 | `POST /api/ask`                        | Full pipeline: distill → arXiv → download → ingest → top-k evidence (used by the UI) |
 | `POST /api/search`                     | Search arXiv and download PDFs (raw query, no distillation) |
-| `GET /api/documents/{document_id}/pdf` | Retrieve a cached PDF          |
+| `GET /api/documents/{document_id}/pdf` | Retrieve a cached PDF; add `?chunk_id=` to highlight a cited passage |
+| `GET /api/documents/{document_id}/pages/{page_num}` | Render one page as PNG; add `?chunk_id=` to highlight a cited passage |
 
 ### `POST /api/ask` pipeline
 
@@ -37,6 +38,13 @@ Implemented in [pipeline.py](pipeline.py); each stage reuses an existing compone
    the store (`external_id = "arxiv:<id>"`) are not converted again.
 5. The distilled question is embedded and `search_chunks` returns the `top_k` closest chunks
    from **this search's papers only**, labelled `S1..Sk` and carrying their PDF page numbers.
+   Each chunk is also located in its PDF ([documents/highlight.py](documents/highlight.py)):
+   `page_num` is the page it was found on and `highlighted` says whether the viewer can
+   highlight it there. `chunk_id` identifies it for the viewer endpoints below.
+6. `answer_from_evidence` ([answer.py](answer.py)) writes the cited answer with the trained
+   checkpoint when `TINKER_ANSWER_CHECKPOINT` is set, and otherwise with the same LLM
+   used for routing. Every citation must be one of the `S1..Sk` labels; claims without a
+   valid citation are dropped, and an answer with no supported claims becomes an abstention.
 
 A failed download or ingest is reported on that paper and does not stop the rest of the batch.
 
@@ -67,6 +75,21 @@ curl -X POST http://127.0.0.1:8000/api/search \
 
 `query` is required. `max_results` defaults to 5 (allowed: 1–20).
 
+**View a citation**
+
+Use an evidence item's `document_id`, `page_num`, and `chunk_id`:
+
+```bash
+# The cited page as an image, with the passage highlighted
+curl "http://127.0.0.1:8000/api/documents/2403.03507v2/pages/1?chunk_id=42" -o page.png
+
+# The whole PDF, with the passage highlighted
+curl "http://127.0.0.1:8000/api/documents/2403.03507v2/pdf?chunk_id=42" -o cited.pdf
+```
+
+Both return 404 if the chunk does not belong to that document or the page does not exist,
+and 503 if Postgres is unreachable.
+
 **Retrieve PDF**
 
 ```bash
@@ -90,4 +113,4 @@ Start the backend from the repository root with the Tinker dependency enabled:
 uv run --extra post-training --with uvicorn uvicorn app.api:app --reload
 ```
 
-`POST /api/ask` retrieves evidence and sends it to the checkpoint for one answer. The response includes cited claims using the same `S1`, `S2`, etc. labels as the evidence, or an abstention. Streamlit displays the result above the evidence. Leave `TINKER_ANSWER_CHECKPOINT` empty to use evidence retrieval alone. The existing question-routing, search, and vector-store configuration is still required. Serving uses live evidence and the backend's key. Benchmark inputs, Qwen grading, and local training runs are only used by the offline evaluation workflow.
+`POST /api/ask` retrieves evidence and sends it to the checkpoint for one answer. The response includes cited claims using the same `S1`, `S2`, etc. labels as the evidence, or an abstention. Streamlit displays the result above the evidence. Leave `TINKER_ANSWER_CHECKPOINT` empty to have the routing LLM (`QQQ_LLM_MODEL`) write the cited answer instead. The existing question-routing, search, and vector-store configuration is still required. Serving uses live evidence and the backend's key. Benchmark inputs, Qwen grading, and local training runs are only used by the offline evaluation workflow.

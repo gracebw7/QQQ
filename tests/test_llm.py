@@ -176,3 +176,23 @@ def test_structured_method_is_forwarded():
     model = Recording(messages=iter([tool_reply(DISTILLED)]), calls=[])
     generate(StructuredLLM(model, structured_method="function_calling"))
     assert seen["method"] == "function_calling"
+
+
+def test_get_llm_ollama_runs_locally_with_thinking_off(monkeypatch):
+    """An ollama: model is served by local Ollama, not Tinker, with an output cap."""
+    monkeypatch.setenv("QQQ_LLM_MODEL", "ollama:qwen3:8b")
+    llm = get_llm()
+    model = llm.chat_model
+    assert type(model).__name__ == "ChatOllama"
+    assert model.model == "qwen3:8b"
+    assert model.temperature == 0
+    assert model.num_predict == 4096
+    assert model.reasoning is False
+    # Local Qwen does not reliably call tools, so keep schema-constrained JSON.
+    assert llm.structured_method is None
+
+
+def test_get_llm_ollama_keeps_explicit_settings():
+    model = get_llm("ollama:qwen3:8b", max_tokens=256, reasoning=True).chat_model
+    assert model.num_predict == 256
+    assert model.reasoning is True

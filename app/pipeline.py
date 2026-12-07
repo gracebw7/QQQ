@@ -1,4 +1,5 @@
-"""End-to-end glue: question -> distill -> arXiv -> download -> ingest -> top-k evidence.
+"""End-to-end glue: question -> distill -> arXiv -> download -> ingest -> top-k evidence
+-> cited answer.
 
 Every stage is an existing component; this module only passes data between
 them. External calls are module-level names so tests can replace them.
@@ -7,10 +8,14 @@ them. External calls are module-level names so tests can replace them.
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 
 from app.answer import answer_from_evidence
 from app.distill import distill_question, plan_searches
+from app.documents import download
 from app.documents.download import download_paper
+from app.documents.highlight import locate_text
 from app.documents.ingest import ingest_paper
 from app.llm import StructuredLLM
 from app.schemas import (
@@ -22,13 +27,55 @@ from app.schemas import (
     SearchQuery,
 )
 from app.search.arxiv_client import search_papers
-from app.vector_store.vec_func import connect_db, embed_query, search_chunks
+from app.vector_store.vec_func import connect_db, embed_query, get_chunk, search_chunks
 
 logger = logging.getLogger(__name__)
+
+ARXIV_PREFIX = "arxiv:"
+_DOCUMENT_ID = re.compile(r"[A-Za-z0-9._-]+")
 
 
 class UpstreamError(RuntimeError):
     """An external service needed for the request (arXiv) could not be reached."""
+
+
+# --- PDF locations for the citation viewer --------------------------------------
+
+
+def pdf_document_id(external_id: str) -> str | None:
+    """Cached-PDF ID for a vector-store ID (``arxiv:<arxiv_id>``), or None if not arXiv.
+
+    Mirrors ``search_papers``: old-style IDs such as ``hep-th/9901001v1`` are cached
+    as ``hep-th_9901001v1``.
+    """
+    if not external_id.startswith(ARXIV_PREFIX):
+        return None
+    document_id = external_id.removeprefix(ARXIV_PREFIX).replace("/", "_")
+    return document_id if _DOCUMENT_ID.fullmatch(document_id) else None
+
+
+def pdf_path(document_id: str) -> Path:
+    return download.CACHE_DIR / f"{document_id}.pdf"
+
+
+def load_chunk(chunk_id: int) -> dict | None:
+    """One stored chunk with its external ID and PDF pages (for the viewer endpoints)."""
+    with connect_db() as conn:
+        return get_chunk(conn, chunk_id)
+
+
+def locate_passage(document_id: str, text: str, page_nums: list[int]) -> tuple[int | None, bool]:
+    """The PDF page holding ``text`` and whether it was found there to highlight."""
+    hint = page_nums[0] if page_nums else None
+    path = pdf_path(document_id)
+    if not path.is_file():
+        return hint, False
+    try:
+        location = locate_text(path, text, page_nums)
+    except Exception:
+        logger.warning("Could not locate chunk text in %s", document_id, exc_info=True)
+        return hint, False
+    return location.page_num or hint, location.found
 
 
 def collect_papers(queries: list[SearchQuery], max_papers: int) -> list[dict]:
@@ -92,16 +139,21 @@ def retrieve_evidence(question: str, papers: dict[int, dict], top_k: int) -> lis
     evidence = []
     for rank, row in enumerate(rows, start=1):
         paper = papers[row["document_id"]]
+        page_nums = list(row["page_nums"] or [])
+        page_num, highlighted = locate_passage(paper["document_id"], row["content"], page_nums)
         evidence.append(Evidence(
             source_id=f"S{rank}",
+            chunk_id=row["chunk_id"],
             document_id=paper["document_id"],
             arxiv_id=paper["arxiv_id"],
             title=row["title"],
             content=row["content"],
             start_line=row["start_line"],
             end_line=row["end_line"],
-            page_nums=list(row["page_nums"] or []),
+            page_nums=page_nums,
             similarity=float(row["similarity"]),
+            page_num=page_num,
+            highlighted=highlighted,
         ))
     return evidence
 
@@ -135,5 +187,6 @@ def run_ask(request: AskRequest, llm: StructuredLLM) -> AskResponse:
         queries=plan.queries,
         papers=results,
         evidence=evidence,
-        answer=answer_from_evidence(question, evidence),
+        # The trained checkpoint answers when configured; otherwise the same LLM.
+        answer=answer_from_evidence(question, evidence, llm),
     )

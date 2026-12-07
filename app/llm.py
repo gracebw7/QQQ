@@ -7,6 +7,10 @@ Models are served by Tinker through its OpenAI-compatible endpoint, using
 LangChain's ``ChatOpenAI`` client. ``QQQ_LLM_MODEL`` picks the model: a Tinker
 base-model ID (e.g. ``"Qwen/Qwen3.5-9B"``) or a ``tinker://.../sampler_weights/...``
 checkpoint path. Authentication uses ``TINKER_API_KEY``.
+
+For local runs without Tinker, an ``ollama:`` model (e.g. ``"ollama:qwen3:8b"``) is
+served by a local Ollama server instead (needs ``ollama serve`` and
+``ollama pull qwen3:8b``).
 """
 
 from __future__ import annotations
@@ -103,13 +107,35 @@ def get_llm(model: str | None = None, **kwargs: Any) -> StructuredLLM:
     Structured output uses tool calling (``method="function_calling"``): Tinker's
     chat endpoint supports ``tools`` but ignores ``response_format``, which is
     ChatOpenAI's default structured-output method.
+
+    An ``ollama:<model>`` name builds a local Ollama model instead; see
+    ``_ollama_llm``.
     """
+    model = model or os.getenv("QQQ_LLM_MODEL", DEFAULT_MODEL)
+    if model.startswith("ollama:"):
+        return _ollama_llm(model.removeprefix("ollama:"), **kwargs)
+
     from langchain_openai import ChatOpenAI
 
-    model = model or os.getenv("QQQ_LLM_MODEL", DEFAULT_MODEL)
     kwargs.setdefault("base_url", os.getenv("TINKER_BASE_URL", TINKER_BASE_URL))
     kwargs.setdefault("api_key", os.getenv("TINKER_API_KEY"))
     kwargs.setdefault("max_tokens", 4096)
     return StructuredLLM(
         ChatOpenAI(model=model, **kwargs), structured_method="function_calling"
     )
+
+
+def _ollama_llm(model: str, **kwargs: Any) -> StructuredLLM:
+    """A local Ollama model, e.g. ``qwen3:8b``.
+
+    Ollama ignores ``max_tokens`` (its output cap is ``num_predict``), and thinking
+    models such as Qwen3 add a long hidden reasoning pass to every call, so it is
+    turned off. Structured output keeps ChatOllama's default, schema-constrained
+    JSON: local Qwen does not reliably call a tool when asked to.
+    """
+    from langchain_ollama import ChatOllama
+
+    kwargs.setdefault("temperature", 0)
+    kwargs.setdefault("num_predict", kwargs.pop("max_tokens", 4096))
+    kwargs.setdefault("reasoning", False)
+    return StructuredLLM(ChatOllama(model=model, **kwargs))

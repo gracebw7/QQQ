@@ -69,6 +69,7 @@ def ask_response_data(response_data, document_id, paper_data):
         } for paper in response_data["papers"]],
         "evidence": [{
             "source_id": "S1",
+            "chunk_id": 42,
             "document_id": document_id,
             "arxiv_id": paper_data["arxiv_id"],
             "title": paper_data["title"],
@@ -77,6 +78,8 @@ def ask_response_data(response_data, document_id, paper_data):
             "end_line": 13,
             "page_nums": [3],
             "similarity": 0.81,
+            "page_num": 3,
+            "highlighted": True,
         }],
     }
 
