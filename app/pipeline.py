@@ -1,59 +1,56 @@
-"""End-to-end question answering over arXiv.
+"""End-to-end glue: question -> distill -> arXiv -> download -> ingest -> top-k evidence
+-> cited answer.
 
-question -> single-question router -> search planner -> arXiv search -> PDF download
--> Markdown conversion -> vector store ingest -> top-k retrieval -> answer model.
+Every stage is an existing component; this module only passes data between
+them. External calls are module-level names so tests can replace them.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
 from pathlib import Path
 
-import psycopg
-
-from app.answer import answer_question
+from app.answer import answer_from_evidence
 from app.distill import distill_question, plan_searches
 from app.documents import download
-from app.documents.convert import pdf_to_markdown
 from app.documents.download import download_paper
 from app.documents.highlight import locate_text
-from app.llm import LLMError, StructuredLLM, get_llm
+from app.documents.ingest import ingest_paper
+from app.llm import StructuredLLM
 from app.schemas import (
+    AskRequest,
     AskResponse,
-    CitationSource,
-    PaperResult,
+    Evidence,
+    IngestedPaper,
     RouterStatus,
-    SearchPlan,
+    SearchQuery,
 )
 from app.search.arxiv_client import search_papers
-from app.vector_store import vec_func
+from app.vector_store.vec_func import connect_db, embed_query, get_chunk, search_chunks
 
 logger = logging.getLogger(__name__)
 
 ARXIV_PREFIX = "arxiv:"
-DEFAULT_TOP_K = 6
 _DOCUMENT_ID = re.compile(r"[A-Za-z0-9._-]+")
 
 
-class SearchUnavailable(RuntimeError):
-    """Every planned arXiv search failed."""
+class UpstreamError(RuntimeError):
+    """An external service needed for the request (arXiv) could not be reached."""
 
 
-# --- Document IDs -------------------------------------------------------------
-
-
-def external_id_for(document_id: str) -> str:
-    """Vector store ID for a cached PDF ID, e.g. ``2106.09685v2`` -> ``arxiv:2106.09685v2``."""
-    return f"{ARXIV_PREFIX}{document_id}"
+# --- PDF locations for the citation viewer --------------------------------------
 
 
 def pdf_document_id(external_id: str) -> str | None:
-    """Cached PDF ID for a vector store ID, or None if it is not an arXiv document."""
+    """Cached-PDF ID for a vector-store ID (``arxiv:<arxiv_id>``), or None if not arXiv.
+
+    Mirrors ``search_papers``: old-style IDs such as ``hep-th/9901001v1`` are cached
+    as ``hep-th_9901001v1``.
+    """
     if not external_id.startswith(ARXIV_PREFIX):
         return None
-    document_id = external_id.removeprefix(ARXIV_PREFIX)
+    document_id = external_id.removeprefix(ARXIV_PREFIX).replace("/", "_")
     return document_id if _DOCUMENT_ID.fullmatch(document_id) else None
 
 
@@ -61,154 +58,135 @@ def pdf_path(document_id: str) -> Path:
     return download.CACHE_DIR / f"{document_id}.pdf"
 
 
-# --- Stages -------------------------------------------------------------------
+def load_chunk(chunk_id: int) -> dict | None:
+    """One stored chunk with its external ID and PDF pages (for the viewer endpoints)."""
+    with connect_db() as conn:
+        return get_chunk(conn, chunk_id)
 
 
-def gather_papers(plan: SearchPlan) -> list[dict]:
-    """Run every planned arXiv query and merge results, dropping duplicates."""
+def locate_passage(document_id: str, text: str, page_nums: list[int]) -> tuple[int | None, bool]:
+    """The PDF page holding ``text`` and whether it was found there to highlight."""
+    hint = page_nums[0] if page_nums else None
+    path = pdf_path(document_id)
+    if not path.is_file():
+        return hint, False
+    try:
+        location = locate_text(path, text, page_nums)
+    except Exception:
+        logger.warning("Could not locate chunk text in %s", document_id, exc_info=True)
+        return hint, False
+    return location.page_num or hint, location.found
+
+
+def collect_papers(queries: list[SearchQuery], max_papers: int) -> list[dict]:
+    """Run each planned query and keep up to ``max_papers`` unique papers, in plan order."""
     papers: list[dict] = []
     seen: set[str] = set()
     failures = 0
-    for query in plan.queries:
+    for query in queries:
+        if len(papers) >= max_papers:
+            break
         try:
             results = search_papers(query.arxiv_query, query.max_results)
         except Exception:
             failures += 1
-            logger.warning("arXiv search failed for %r", query.arxiv_query, exc_info=True)
+            logger.warning("arXiv query failed: %s", query.arxiv_query, exc_info=True)
             continue
         for paper in results:
-            if paper["document_id"] not in seen:
-                seen.add(paper["document_id"])
-                papers.append(paper)
-    if plan.queries and failures == len(plan.queries):
-        raise SearchUnavailable("Unable to search arXiv right now.")
+            if paper["arxiv_id"] in seen:
+                continue
+            seen.add(paper["arxiv_id"])
+            papers.append(paper)
+            if len(papers) >= max_papers:
+                break
+    if queries and failures == len(queries):
+        raise UpstreamError("Every arXiv query failed")
     return papers
 
 
-def ensure_ingested(paper: dict) -> bool:
-    """Store a downloaded paper in the vector store unless it is already there.
+def process_paper(paper: dict) -> tuple[IngestedPaper, int | None]:
+    """Download and ingest one paper. Failures are recorded, never raised."""
+    download = download_paper(paper)
+    status = download["status"]
+    vector_id = None
+    ingest_status, ingest_error = "skipped", None
 
-    Returns True when the paper was newly indexed.
-    """
-    external_id = external_id_for(paper["document_id"])
-    with vec_func.connect_db() as conn:
-        if vec_func.get_document(conn, external_id) is not None:
-            return False
-    converted = pdf_to_markdown(paper)
-    try:
-        vec_func.parse_and_save(
-            converted.markdown,
-            external_id,
-            title=paper.get("title"),
-            source=paper.get("pdf_url"),
-            page_lines=converted.page_lines,
-        )
-    except psycopg.errors.UniqueViolation:
-        return False  # indexed by a concurrent request
-    return True
-
-
-def fetch_and_index(papers: Iterable[dict]) -> list[PaperResult]:
-    """Download each paper and index it. A paper that fails to convert is skipped."""
-    results = []
-    for paper in papers:
-        outcome = download_paper(paper)
-        status = outcome["status"]
-        results.append(PaperResult(**paper, download_status=status, download_error=outcome["error"]))
-        if status not in ("downloaded", "cached"):
-            continue
+    if status in ("downloaded", "cached"):
         try:
-            ensure_ingested(paper)
-        except psycopg.Error:
-            raise
-        except Exception:
-            logger.exception("Could not index %s", paper["document_id"])
-    return results
+            vector_id, created = ingest_paper(paper)
+            ingest_status = "ingested" if created else "cached"
+        except Exception as error:
+            logger.warning("Ingesting %s failed", paper["arxiv_id"], exc_info=True)
+            ingest_status, ingest_error = "failed", str(error)
+
+    result = IngestedPaper(
+        **paper,
+        download_status=status,
+        download_error=download["error"],
+        ingest_status=ingest_status,
+        ingest_error=ingest_error,
+    )
+    return result, vector_id
 
 
-def retrieve_chunks(question: str, limit: int = DEFAULT_TOP_K) -> list[dict]:
-    """Top-k chunks across every stored document, closest first."""
-    embedding = vec_func.embed_chunk([question])[0].tolist()
-    with vec_func.connect_db() as conn:
-        return vec_func.search_chunks(conn, embedding, limit=limit)
-
-
-def load_chunk(chunk_id: int) -> dict | None:
-    with vec_func.connect_db() as conn:
-        return vec_func.get_chunk(conn, chunk_id)
-
-
-def _locate(
-    document_id: str | None, text: str, page_nums: list[int]
-) -> tuple[str | None, int | None, bool]:
-    """Return the PDF ID (None if not cached), the page holding ``text``, and whether it was found."""
-    hint = page_nums[0] if page_nums else None
-    if document_id is None or not pdf_path(document_id).is_file():
-        return None, hint, False
-    try:
-        location = locate_text(pdf_path(document_id), text, page_nums)
-    except Exception:
-        logger.warning("Could not locate chunk text in %s", document_id, exc_info=True)
-        return document_id, hint, False
-    return document_id, location.page_num or hint, location.found
-
-
-def build_sources(rows: list[dict]) -> list[CitationSource]:
-    """Label retrieved chunks S1..Sk in retrieval order (S1 = closest)."""
-    sources = []
-    for index, row in enumerate(rows, start=1):
-        page_nums = list(row.get("page_nums") or [])
-        document_id, page_num, found = _locate(
-            pdf_document_id(row["external_id"]), row["content"], page_nums
-        )
-        sources.append(CitationSource(
-            source_id=f"S{index}",
+def retrieve_evidence(question: str, papers: dict[int, dict], top_k: int) -> list[Evidence]:
+    """Top-k chunks for ``question`` from the given vector-store documents only."""
+    if not papers:
+        return []
+    vector = embed_query(question)
+    with connect_db() as conn:
+        rows = search_chunks(conn, vector, limit=top_k, document_ids=list(papers))
+    evidence = []
+    for rank, row in enumerate(rows, start=1):
+        paper = papers[row["document_id"]]
+        page_nums = list(row["page_nums"] or [])
+        page_num, highlighted = locate_passage(paper["document_id"], row["content"], page_nums)
+        evidence.append(Evidence(
+            source_id=f"S{rank}",
             chunk_id=row["chunk_id"],
-            document_id=document_id,
-            title=row.get("title"),
-            text=row["content"],
+            document_id=paper["document_id"],
+            arxiv_id=paper["arxiv_id"],
+            title=row["title"],
+            content=row["content"],
+            start_line=row["start_line"],
+            end_line=row["end_line"],
+            page_nums=page_nums,
             similarity=float(row["similarity"]),
             page_num=page_num,
-            highlighted=found,
+            highlighted=highlighted,
         ))
-    return sources
+    return evidence
 
 
-def _default_llm() -> StructuredLLM:
-    try:
-        return get_llm()
-    except Exception as exc:
-        raise LLMError(f"Could not set up the language model: {exc}") from exc
-
-
-def run_question(
-    question: str, llm: StructuredLLM | None = None, *, top_k: int = DEFAULT_TOP_K
-) -> AskResponse:
-    """Answer one research question with citations into the retrieved papers.
-
-    Raises ``LLMError`` when the model fails, ``SearchUnavailable`` when every
-    arXiv search fails, and ``psycopg.Error`` when the vector store fails.
-    """
-    llm = llm or _default_llm()
-
-    decision = distill_question(question, llm)
+def run_ask(request: AskRequest, llm: StructuredLLM) -> AskResponse:
+    decision = distill_question(request.query, llm)
     if decision.status is RouterStatus.NEEDS_REFRAME:
         return AskResponse(
-            status="needs_reframe", question=question, message=decision.reframe_message
+            status="needs_reframe",
+            query=request.query,
+            reframe_message=decision.reframe_message,
         )
-    distilled = decision.distilled_question
 
-    plan = plan_searches(distilled, llm)
-    papers = fetch_and_index(gather_papers(plan))
-    sources = build_sources(retrieve_chunks(distilled, top_k))
-    answer = answer_question(distilled, sources, llm)
+    question = decision.distilled_question
+    plan = plan_searches(question, llm)
+    papers = collect_papers(plan.queries, request.max_papers)
 
+    results: list[IngestedPaper] = []
+    stored: dict[int, dict] = {}  # vector-store document id -> paper
+    for paper in papers:
+        result, vector_id = process_paper(paper)
+        results.append(result)
+        if vector_id is not None:
+            stored[vector_id] = paper
+
+    evidence = retrieve_evidence(question, stored, request.top_k)
     return AskResponse(
-        status=answer.status,
-        question=question,
-        distilled_question=distilled,
-        message=answer.abstention_message,
-        claims=answer.claims,
-        sources=sources,
-        papers=papers,
+        status="ok",
+        query=request.query,
+        distilled_question=question,
+        queries=plan.queries,
+        papers=results,
+        evidence=evidence,
+        # The trained checkpoint answers when configured; otherwise the same LLM.
+        answer=answer_from_evidence(question, evidence, llm),
     )

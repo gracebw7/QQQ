@@ -7,10 +7,6 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
-from app.llm import LLMError
-from app.pipeline import SearchUnavailable
-from app.schemas import AskResponse
-
 
 @pytest.fixture
 def api_setup(monkeypatch, tmp_path, paper_data, response_data):
@@ -125,6 +121,69 @@ def test_pdf_endpoint_serves_cached_bytes(api_setup, tmp_path, pdf_bytes, docume
     download.assert_not_called()
 
 
+@pytest.fixture
+def ask_setup(monkeypatch, ask_response_data):
+    from app import api
+    from app.schemas import AskResponse
+
+    llm = object()
+    run = Mock(return_value=AskResponse.model_validate(ask_response_data))
+    monkeypatch.setattr(api, "run_ask", run)
+    api.app.dependency_overrides[api.get_llm_dep] = lambda: llm
+    with TestClient(api.app) as client:
+        yield client, run, llm
+    api.app.dependency_overrides.clear()
+
+
+def test_ask_passes_request_and_llm_to_pipeline(ask_setup, ask_response_data):
+    """The endpoint is thin: it forwards the validated request to the pipeline."""
+    client, run, llm = ask_setup
+    response = client.post("/api/ask", json={"query": "lora memory?", "max_papers": 2})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["evidence"][0]["page_nums"] == [3]
+    assert body["papers"][0]["ingest_status"] == "ingested"
+    request, passed_llm = run.call_args.args
+    assert (request.query, request.max_papers, request.top_k) == ("lora memory?", 2, 6)
+    assert passed_llm is llm
+
+
+def test_ask_returns_reframe_as_success(ask_setup):
+    from app.schemas import AskResponse
+
+    client, run, _ = ask_setup
+    run.return_value = AskResponse(status="needs_reframe", query="hi", reframe_message="Ask one question.")
+    response = client.post("/api/ask", json={"query": "hi"})
+    assert response.status_code == 200
+    assert response.json()["reframe_message"] == "Ask one question."
+
+
+@pytest.mark.parametrize("payload", [{}, {"query": "LoRA", "max_papers": 0}, {"query": "LoRA", "max_papers": 21},
+                                     {"query": "LoRA", "top_k": 0}])
+def test_ask_rejects_invalid_controls(ask_setup, payload):
+    client, run, _ = ask_setup
+    assert client.post("/api/ask", json=payload).status_code == 422
+    run.assert_not_called()
+
+
+def _errors():
+    import psycopg
+    from app.llm import LLMError
+    from app.pipeline import UpstreamError
+
+    return [(LLMError("down"), 502), (UpstreamError("arxiv"), 502), (psycopg.OperationalError("no db"), 503)]
+
+
+@pytest.mark.parametrize("error, status", _errors())
+def test_ask_maps_stage_failures_to_http_errors(ask_setup, error, status):
+    client, run, _ = ask_setup
+    run.side_effect = error
+    response = client.post("/api/ask", json={"query": "LoRA"})
+    assert response.status_code == status
+    assert response.json()["detail"]
+
+
 @pytest.mark.parametrize("identifier", ["a" * 64, "invalid", "..%5Coutside", "%2e%2e%2foutside"])
 def test_pdf_endpoint_rejects_missing_or_unsafe_paths(api_setup, identifier, tmp_path, pdf_bytes):
     """Missing IDs and traversal attempts cannot expose other files."""
@@ -133,62 +192,9 @@ def test_pdf_endpoint_rejects_missing_or_unsafe_paths(api_setup, identifier, tmp
     assert client.get(f"/api/documents/{identifier}/pdf").status_code == 404
 
 
-# --- /api/ask and citation highlighting ---------------------------------------
+# --- Citation highlighting ----------------------------------------------------
 
 PASSAGE = "LoRA reduces the number of trainable parameters by 10,000 times."
-
-
-@pytest.fixture
-def ask_response():
-    return AskResponse(
-        status="answered",
-        question="How many parameters does LoRA train?",
-        distilled_question="How many trainable parameters does LoRA use?",
-        claims=[{"text": "LoRA trains 10,000 times fewer parameters.", "citations": ["S1"]}],
-        sources=[{
-            "source_id": "S1", "chunk_id": 5, "document_id": "2106.09685v2", "title": "LoRA",
-            "text": PASSAGE, "similarity": 0.9, "page_num": 2, "highlighted": True,
-        }],
-    )
-
-
-@pytest.fixture
-def run_question(monkeypatch, ask_response):
-    from app import api
-
-    fake = Mock(return_value=ask_response)
-    monkeypatch.setattr(api, "run_question", fake)
-    return fake
-
-
-def test_ask_returns_cited_answer(api_setup, run_question, ask_response):
-    """The endpoint returns the pipeline's answer unchanged."""
-    client, search, download = api_setup
-    response = client.post("/api/ask", json={"question": "  How many parameters does LoRA train?  "})
-    assert response.status_code == 200
-    assert response.json() == ask_response.model_dump(mode="json")
-    run_question.assert_called_once_with("How many parameters does LoRA train?")
-
-
-@pytest.mark.parametrize("payload", [{}, {"question": ""}, {"question": "   "}])
-def test_ask_rejects_blank_question(api_setup, run_question, payload):
-    client, _, _ = api_setup
-    assert client.post("/api/ask", json=payload).status_code == 422
-    run_question.assert_not_called()
-
-
-@pytest.mark.parametrize("error, status", [
-    (LLMError("model down"), 502),
-    (SearchUnavailable("arXiv down"), 502),
-    (psycopg.OperationalError("connection refused"), 503),
-])
-def test_ask_translates_failures(api_setup, run_question, error, status):
-    """Model, arXiv and database outages return clear errors, not a 500."""
-    client, _, _ = api_setup
-    run_question.side_effect = error
-    response = client.post("/api/ask", json={"question": "What is LoRA?"})
-    assert response.status_code == status
-    assert response.json()["detail"]
 
 
 @pytest.fixture

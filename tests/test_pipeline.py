@@ -1,13 +1,8 @@
-"""run_question wiring: routing, search, indexing, retrieval, and answering.
+"""run_ask glue: every external stage is replaced by a fake."""
 
-The real router, planner and answer functions run against a recording fake LLM;
-arXiv, downloads, the vector store and PDF conversion are replaced by fakes.
-"""
+from contextlib import contextmanager
+from unittest.mock import Mock
 
-from types import SimpleNamespace
-from unittest.mock import MagicMock
-
-import psycopg
 import pymupdf
 import pytest
 
@@ -15,18 +10,18 @@ from app import pipeline
 from app.documents import download
 from app.llm import LLMError
 from app.schemas import (
-    ABSTENTION_MESSAGE,
-    AnswerTarget,
+    AskRequest,
+    GroundedAnswer,
     RouterDecision,
     RouterStatus,
     SearchPlan,
+    SearchQuery,
 )
-
-QUESTION = "How much memory does LoRA save during fine-tuning?"
-PASSAGE = "LoRA reduces GPU memory requirements by three times during fine-tuning."
 
 
 class RecordingLLM:
+    """Stands in for StructuredLLM: returns canned outputs in order."""
+
     def __init__(self, *results):
         self.results = list(results)
         self.calls = []
@@ -39,263 +34,234 @@ class RecordingLLM:
         return result
 
 
-def routed(question=QUESTION):
-    return RouterDecision(status=RouterStatus.DISTILLED, distilled_question=question)
+QUESTION = "How does LoRA reduce training memory?"
+
+
+def distilled():
+    return RouterDecision(status=RouterStatus.DISTILLED, distilled_question=QUESTION)
 
 
 def plan(*queries):
     return SearchPlan(queries=[
-        {"search_term": q, "arxiv_query": f"all:{q}", "max_results": 2} for q in queries
+        SearchQuery(search_term=f"term {i}", arxiv_query=q, max_results=3)
+        for i, q in enumerate(queries or ["abs:lora"])
     ])
 
 
-def answer(*claims):
-    return AnswerTarget(status="answered", claims=[{"text": t, "citations": c} for t, c in claims])
-
-
-def paper(document_id, **overrides):
-    return {
-        "document_id": document_id,
-        "arxiv_id": document_id,
-        "title": f"Paper {document_id}",
-        "authors": ["A. Author"],
-        "abstract": "Abstract.",
-        "published": "2021-06-17T00:00:00+00:00",
-        "pdf_url": f"https://arxiv.org/pdf/{document_id}",
-        **overrides,
-    }
-
-
-def row(chunk_id, external_id="arxiv:2106.09685v2", content=PASSAGE, page_nums=(1,), similarity=0.9):
-    return {
-        "chunk_id": chunk_id, "external_id": external_id, "title": "LoRA",
-        "content": content, "page_nums": list(page_nums), "similarity": similarity,
-    }
+def make_paper(paper_data, arxiv_id):
+    document_id = arxiv_id.replace("/", "_")
+    return {**paper_data, "arxiv_id": arxiv_id, "document_id": document_id,
+            "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}"}
 
 
 @pytest.fixture
-def stages(monkeypatch, tmp_path):
-    """Replace external stages with fakes that record their calls."""
+def fakes(monkeypatch, paper_data, tmp_path):
+    connection = object()
+
+    @contextmanager
+    def connect():
+        yield connection
+
+    # Cached PDFs for locating passages live in an empty temp folder unless a test adds one.
     monkeypatch.setattr(download, "CACHE_DIR", tmp_path)
-    fakes = SimpleNamespace(
-        search=MagicMock(side_effect=lambda query, k: [paper("2106.09685v2")]),
-        download=MagicMock(return_value={"status": "downloaded", "error": None}),
-        ingest=MagicMock(return_value=True),
-        retrieve=MagicMock(return_value=[row(1), row(2, similarity=0.5)]),
-    )
-    monkeypatch.setattr(pipeline, "search_papers", fakes.search)
-    monkeypatch.setattr(pipeline, "download_paper", fakes.download)
-    monkeypatch.setattr(pipeline, "ensure_ingested", fakes.ingest)
-    monkeypatch.setattr(pipeline, "retrieve_chunks", fakes.retrieve)
-    return fakes
+    papers = [make_paper(paper_data, f"2401.0000{i}v1") for i in range(1, 4)]
+    stubs = {
+        "search_papers": Mock(return_value=papers),
+        "download_paper": Mock(return_value={"status": "downloaded", "error": None}),
+        "ingest_paper": Mock(side_effect=lambda p: (int(p["arxiv_id"][9]), True)),
+        "embed_query": Mock(return_value=[0.1] * 384),
+        "search_chunks": Mock(return_value=[]),
+        "connect_db": connect,
+        "answer_from_evidence": Mock(return_value=None),
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(pipeline, name, stub)
+    stubs["papers"] = papers
+    stubs["connection"] = connection
+    stubs["cache_dir"] = tmp_path
+    return stubs
 
 
-def test_answered_question_runs_every_stage(stages):
-    llm = RecordingLLM(routed(), plan("LoRA memory"), answer(("LoRA saves memory.", ["S1"])))
-    result = pipeline.run_question("  so, how much memory does LoRA save?  ", llm)
-    assert [call["schema"] for call in llm.calls] == [RouterDecision, SearchPlan, AnswerTarget]
-    stages.search.assert_called_once_with("all:LoRA memory", 2)
-    stages.ingest.assert_called_once()
-    stages.retrieve.assert_called_once_with(QUESTION, pipeline.DEFAULT_TOP_K)
-    assert QUESTION in llm.calls[2]["user"]
-    assert result.status == "answered"
-    assert result.distilled_question == QUESTION
-    assert result.message is None
-    assert [c.text for c in result.claims] == ["LoRA saves memory."]
-    assert [s.source_id for s in result.sources] == ["S1", "S2"]
-    assert [p.document_id for p in result.papers] == ["2106.09685v2"]
-
-
-def test_reframe_stops_before_searching(stages):
-    message = "Which of these questions should I answer first?"
-    llm = RecordingLLM(RouterDecision(status=RouterStatus.NEEDS_REFRAME, reframe_message=message))
-    result = pipeline.run_question("What is LoRA? And DPO? And RLHF?", llm)
-    assert result.status == "needs_reframe"
-    assert result.message == message
-    assert result.sources == []
+def test_reframe_returns_early_without_searching(fakes):
+    llm = RecordingLLM(RouterDecision(
+        status=RouterStatus.NEEDS_REFRAME, reframe_message="Which one first?"))
+    response = pipeline.run_ask(AskRequest(query="LoRA? GaLore? DoRA?"), llm)
+    assert response.status == "needs_reframe"
+    assert response.reframe_message == "Which one first?"
+    assert response.papers == [] and response.evidence == []
     assert len(llm.calls) == 1
-    stages.search.assert_not_called()
-    stages.retrieve.assert_not_called()
+    fakes["search_papers"].assert_not_called()
 
 
-def test_empty_retrieval_abstains_without_answer_call(stages):
-    stages.retrieve.return_value = []
-    llm = RecordingLLM(routed(), plan("LoRA"))
-    result = pipeline.run_question(QUESTION, llm)
-    assert result.status == "abstained"
-    assert result.message == ABSTENTION_MESSAGE
-    assert len(llm.calls) == 2
+def test_empty_question_is_reframed_without_llm(fakes):
+    llm = RecordingLLM()
+    response = pipeline.run_ask(AskRequest(query="   "), llm)
+    assert response.status == "needs_reframe"
+    assert llm.calls == []
 
 
-def test_model_abstention_is_passed_through(stages):
-    llm = RecordingLLM(routed(), plan("LoRA"), AnswerTarget(status="abstained"))
-    result = pipeline.run_question(QUESTION, llm)
-    assert result.status == "abstained"
-    assert result.claims == []
-    assert result.message == ABSTENTION_MESSAGE
-    assert len(result.sources) == 2
+def test_distilled_question_drives_planner_and_searches(fakes):
+    llm = RecordingLLM(distilled(), plan('abs:"low-rank adaptation"', "abs:memory"))
+    response = pipeline.run_ask(AskRequest(query="lora memory??", max_papers=20), llm)
+    assert llm.calls[1]["user"] == QUESTION
+    assert response.distilled_question == QUESTION
+    assert [q.arxiv_query for q in response.queries] == ['abs:"low-rank adaptation"', "abs:memory"]
+    assert [c.args for c in fakes["search_papers"].call_args_list] == [
+        ('abs:"low-rank adaptation"', 3), ("abs:memory", 3)
+    ]
 
 
-def test_papers_are_deduplicated_across_queries(stages):
-    results = {"all:a": [paper("1"), paper("2")], "all:b": [paper("2"), paper("3")]}
-    stages.search.side_effect = lambda query, k: results[query]
-    llm = RecordingLLM(routed(), plan("a", "b"), AnswerTarget(status="abstained"))
-    result = pipeline.run_question(QUESTION, llm)
-    assert [p.document_id for p in result.papers] == ["1", "2", "3"]
-    assert stages.download.call_count == 3
+def test_results_are_deduplicated_across_queries_and_capped(fakes):
+    papers = fakes["papers"]
+    fakes["search_papers"].side_effect = [papers[:2], papers[1:]]
+    llm = RecordingLLM(distilled(), plan("q1", "q2"))
+    response = pipeline.run_ask(AskRequest(query="q", max_papers=3), llm)
+    assert [p.arxiv_id for p in response.papers] == [p["arxiv_id"] for p in papers]
+
+    fakes["search_papers"].reset_mock(side_effect=True)
+    fakes["search_papers"].return_value = papers
+    llm = RecordingLLM(distilled(), plan("q1", "q2"))
+    response = pipeline.run_ask(AskRequest(query="q", max_papers=2), llm)
+    assert len(response.papers) == 2
+    assert fakes["search_papers"].call_count == 1  # cap reached, second query skipped
 
 
-def test_one_failed_search_does_not_stop_the_others(stages):
-    def search(query, k):
-        if query == "all:a":
-            raise RuntimeError("arXiv hiccup")
-        return [paper("3")]
+def test_one_failing_query_is_skipped_but_all_failing_raises(fakes):
+    papers = fakes["papers"]
+    fakes["search_papers"].side_effect = [RuntimeError("503"), papers]
+    response = pipeline.run_ask(AskRequest(query="q"), RecordingLLM(distilled(), plan("q1", "q2")))
+    assert len(response.papers) == 3
 
-    stages.search.side_effect = search
-    llm = RecordingLLM(routed(), plan("a", "b"), AnswerTarget(status="abstained"))
-    assert [p.document_id for p in pipeline.run_question(QUESTION, llm).papers] == ["3"]
-
-
-def test_all_searches_failing_raises(stages):
-    stages.search.side_effect = RuntimeError("arXiv down")
-    llm = RecordingLLM(routed(), plan("a", "b"))
-    with pytest.raises(pipeline.SearchUnavailable):
-        pipeline.run_question(QUESTION, llm)
+    fakes["search_papers"].side_effect = RuntimeError("503")
+    with pytest.raises(pipeline.UpstreamError):
+        pipeline.run_ask(AskRequest(query="q"), RecordingLLM(distilled(), plan("q1", "q2")))
 
 
-def test_failed_downloads_are_listed_but_not_indexed(stages):
-    stages.search.side_effect = lambda query, k: [paper("1"), paper("2")]
-    stages.download.side_effect = [
-        {"status": "failed", "error": "Download timed out"},
+def test_failed_download_is_skipped_and_failed_ingest_does_not_stop_batch(fakes):
+    fakes["download_paper"].side_effect = [
+        {"status": "failed", "error": "timeout"},
         {"status": "cached", "error": None},
+        {"status": "downloaded", "error": None},
     ]
-    llm = RecordingLLM(routed(), plan("a"), AnswerTarget(status="abstained"))
-    result = pipeline.run_question(QUESTION, llm)
-    assert [(p.document_id, p.download_status, p.download_error) for p in result.papers] == [
-        ("1", "failed", "Download timed out"), ("2", "cached", None),
+    fakes["ingest_paper"].side_effect = [ValueError("bad pdf"), (3, False)]
+    response = pipeline.run_ask(AskRequest(query="q"), RecordingLLM(distilled(), plan()))
+    assert [(p.download_status, p.ingest_status) for p in response.papers] == [
+        ("failed", "skipped"), ("cached", "failed"), ("downloaded", "cached")
     ]
-    assert [c.args[0]["document_id"] for c in stages.ingest.call_args_list] == ["2"]
+    assert response.papers[1].ingest_error == "bad pdf"
+    assert fakes["ingest_paper"].call_count == 2
+    assert fakes["search_chunks"].call_args.kwargs["document_ids"] == [3]
 
 
-def test_conversion_failure_does_not_stop_the_batch(stages):
-    stages.search.side_effect = lambda query, k: [paper("1"), paper("2")]
-    stages.ingest.side_effect = [ValueError("unreadable PDF"), True]
-    llm = RecordingLLM(routed(), plan("a"), AnswerTarget(status="abstained"))
-    result = pipeline.run_question(QUESTION, llm)
-    assert len(result.papers) == 2
-    assert stages.ingest.call_count == 2
+def test_evidence_is_limited_to_this_search_and_labelled(fakes):
+    fakes["search_chunks"].return_value = [
+        dict(chunk_id=7, document_id=2, start_line=5, end_line=6, content="Best.",
+             external_id="arxiv:2401.00002v1", title="Paper 2", source=None,
+             page_nums=[2, 3], similarity=0.9),
+        dict(chunk_id=8, document_id=1, start_line=9, end_line=9, content="Next.",
+             external_id="arxiv:2401.00001v1", title="Paper 1", source=None,
+             page_nums=[], similarity=0.5),
+    ]
+    response = pipeline.run_ask(AskRequest(query="q", top_k=4), RecordingLLM(distilled(), plan()))
+    fakes["embed_query"].assert_called_once_with(QUESTION)
+    args, kwargs = fakes["search_chunks"].call_args
+    assert args == (fakes["connection"], [0.1] * 384)
+    assert kwargs == {"limit": 4, "document_ids": [1, 2, 3]}
+    assert [(e.source_id, e.document_id, e.page_nums) for e in response.evidence] == [
+        ("S1", "2401.00002v1", [2, 3]), ("S2", "2401.00001v1", [])
+    ]
 
 
-def test_database_errors_propagate(stages):
-    stages.ingest.side_effect = psycopg.OperationalError("connection refused")
-    llm = RecordingLLM(routed(), plan("a"))
-    with pytest.raises(psycopg.OperationalError):
-        pipeline.run_question(QUESTION, llm)
+def test_no_stored_papers_skips_retrieval(fakes):
+    fakes["download_paper"].return_value = {"status": "failed", "error": "x"}
+    response = pipeline.run_ask(AskRequest(query="q"), RecordingLLM(distilled(), plan()))
+    assert response.status == "ok" and response.evidence == []
+    fakes["embed_query"].assert_not_called()
+    fakes["search_chunks"].assert_not_called()
 
 
-def test_llm_errors_propagate(stages):
-    llm = RecordingLLM(LLMError("model unavailable"))
+def test_llm_failure_propagates(fakes):
     with pytest.raises(LLMError):
-        pipeline.run_question(QUESTION, llm)
+        pipeline.run_ask(AskRequest(query="q"), RecordingLLM(LLMError("down")))
+    fakes["search_papers"].assert_not_called()
 
 
-def test_missing_model_configuration_is_reported_as_llm_error(monkeypatch):
-    monkeypatch.setattr(pipeline, "get_llm", MagicMock(side_effect=ValueError("no API key")))
-    with pytest.raises(LLMError, match="no API key"):
-        pipeline.run_question(QUESTION)
+# --- Answers and citation-viewer locations ------------------------------------
+
+PASSAGE = "LoRA freezes the pretrained weights and trains low-rank update matrices instead."
 
 
-# --- Sources ------------------------------------------------------------------
+def chunk_row(chunk_id=7, document_id=2, content=PASSAGE, page_nums=(1, 2), similarity=0.9):
+    return dict(chunk_id=chunk_id, document_id=document_id, start_line=5, end_line=6,
+                content=content, external_id=f"arxiv:2401.0000{document_id}v1",
+                title=f"Paper {document_id}", source=None, page_nums=list(page_nums),
+                similarity=similarity)
 
 
-def write_pdf(path, page_texts):
+def write_pdf(path, pages):
     document = pymupdf.open()
-    for text in page_texts:
-        page = document.new_page()
-        page.insert_textbox(pymupdf.Rect(72, 72, 400, 700), text, fontsize=11)
+    for text in pages:
+        document.new_page().insert_textbox(pymupdf.Rect(72, 72, 400, 700), text, fontsize=11)
     document.save(path)
     document.close()
 
 
-def test_sources_are_labelled_in_retrieval_order_and_located(stages, tmp_path):
-    write_pdf(tmp_path / "2106.09685v2.pdf", ["Front matter only.", f"Intro. {PASSAGE} More."])
-    sources = pipeline.build_sources([
-        row(7, page_nums=[1, 2], similarity=0.9),
-        row(3, content="Text that is not in the PDF at all, anywhere.", page_nums=[1], similarity=0.4),
-    ])
-    first, second = sources
-    assert (first.source_id, first.chunk_id, first.similarity) == ("S1", 7, 0.9)
-    assert (first.document_id, first.page_num, first.highlighted) == ("2106.09685v2", 2, True)
-    assert (second.source_id, second.page_num, second.highlighted) == ("S2", 1, False)
+def test_answer_gets_question_evidence_and_llm(fakes):
+    """The distilled question, retrieved evidence and the same LLM go to the answer step."""
+    fakes["search_chunks"].return_value = [chunk_row()]
+    answer = GroundedAnswer(decision="answer", claims=[{"text": "LoRA trains less.", "citations": ["S1"]}])
+    fakes["answer_from_evidence"].return_value = answer
+    llm = RecordingLLM(distilled(), plan())
+    response = pipeline.run_ask(AskRequest(query="q"), llm)
+    question, evidence, passed_llm = fakes["answer_from_evidence"].call_args.args
+    assert question == QUESTION
+    assert [e.source_id for e in evidence] == ["S1"]
+    assert passed_llm is llm
+    assert response.answer == answer
 
 
-def test_sources_without_cached_pdf_have_no_document(stages):
-    [source] = pipeline.build_sources([row(1, page_nums=[3])])
-    assert source.document_id is None
-    assert source.page_num == 3
-    assert not source.highlighted
+def test_evidence_carries_chunk_id_and_located_page(fakes):
+    """The viewer gets the chunk ID and the page where the passage was found."""
+    write_pdf(fakes["cache_dir"] / "2401.00002v1.pdf", ["Title page only.", f"Intro. {PASSAGE} More."])
+    fakes["search_chunks"].return_value = [chunk_row(page_nums=(1, 2))]
+    [item] = pipeline.run_ask(AskRequest(query="q"), RecordingLLM(distilled(), plan())).evidence
+    assert (item.chunk_id, item.page_num, item.highlighted) == (7, 2, True)
 
 
-def test_non_arxiv_sources_have_no_document(stages):
-    [source] = pipeline.build_sources([row(1, external_id="local:notes", page_nums=[])])
-    assert source.document_id is None
-    assert source.page_num is None
+def test_unlocated_passage_falls_back_to_first_page_hint(fakes):
+    write_pdf(fakes["cache_dir"] / "2401.00002v1.pdf", ["Nothing relevant here.", "Still nothing."])
+    fakes["search_chunks"].return_value = [chunk_row(page_nums=(2,))]
+    [item] = pipeline.run_ask(AskRequest(query="q"), RecordingLLM(distilled(), plan())).evidence
+    assert (item.page_num, item.highlighted) == (2, False)
+
+
+def test_missing_pdf_keeps_page_hint_without_highlight(fakes):
+    fakes["search_chunks"].return_value = [chunk_row(page_nums=(4,))]
+    [item] = pipeline.run_ask(AskRequest(query="q"), RecordingLLM(distilled(), plan())).evidence
+    assert (item.page_num, item.highlighted) == (4, False)
 
 
 @pytest.mark.parametrize("external_id, expected", [
     ("arxiv:2106.09685v2", "2106.09685v2"),
-    ("arxiv:hep-th_9901001v1", "hep-th_9901001v1"),
-    ("arxiv:../etc/passwd", None),
+    ("arxiv:hep-th/9901001v1", "hep-th_9901001v1"),
+    ("arxiv:../etc/passwd", ".._etc_passwd"),  # no "/" left, so it stays in the cache dir
+    ("arxiv:bad id", None),
     ("local:2106.09685v2", None),
     ("arxiv:", None),
 ])
-def test_pdf_document_id(external_id, expected):
+def test_pdf_document_id_matches_download_cache_names(external_id, expected):
     assert pipeline.pdf_document_id(external_id) == expected
 
 
-def test_external_id_round_trip():
-    assert pipeline.pdf_document_id(pipeline.external_id_for("2106.09685v2")) == "2106.09685v2"
+def test_load_chunk_reads_one_chunk(monkeypatch):
+    conn = object()
 
+    @contextmanager
+    def connect():
+        yield conn
 
-# --- Ingestion ----------------------------------------------------------------
-
-
-@pytest.fixture
-def store(monkeypatch):
-    conn = MagicMock()
-    conn.__enter__.return_value = conn
-    conn.__exit__.return_value = False
-    fakes = SimpleNamespace(
-        conn=conn,
-        get_document=MagicMock(return_value=None),
-        parse_and_save=MagicMock(return_value=1),
-        convert=MagicMock(return_value=SimpleNamespace(markdown="# T\n\nText.\n", page_lines=["p"])),
-    )
-    monkeypatch.setattr(pipeline.vec_func, "connect_db", lambda: conn)
-    monkeypatch.setattr(pipeline.vec_func, "get_document", fakes.get_document)
-    monkeypatch.setattr(pipeline.vec_func, "parse_and_save", fakes.parse_and_save)
-    monkeypatch.setattr(pipeline, "pdf_to_markdown", fakes.convert)
-    return fakes
-
-
-def test_ensure_ingested_converts_and_saves_new_papers(store):
-    item = paper("2106.09685v2")
-    assert pipeline.ensure_ingested(item) is True
-    store.get_document.assert_called_once_with(store.conn, "arxiv:2106.09685v2")
-    store.convert.assert_called_once_with(item)
-    store.parse_and_save.assert_called_once_with(
-        "# T\n\nText.\n", "arxiv:2106.09685v2",
-        title=item["title"], source=item["pdf_url"], page_lines=["p"],
-    )
-
-
-def test_ensure_ingested_skips_stored_papers(store):
-    store.get_document.return_value = object()
-    assert pipeline.ensure_ingested(paper("2106.09685v2")) is False
-    store.convert.assert_not_called()
-    store.parse_and_save.assert_not_called()
-
-
-def test_ensure_ingested_tolerates_concurrent_insert(store):
-    store.parse_and_save.side_effect = psycopg.errors.UniqueViolation("duplicate key")
-    assert pipeline.ensure_ingested(paper("2106.09685v2")) is False
+    get_chunk = Mock(return_value={"chunk_id": 5})
+    monkeypatch.setattr(pipeline, "connect_db", connect)
+    monkeypatch.setattr(pipeline, "get_chunk", get_chunk)
+    assert pipeline.load_chunk(5) == {"chunk_id": 5}
+    get_chunk.assert_called_once_with(conn, 5)

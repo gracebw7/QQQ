@@ -20,27 +20,24 @@ When the user asks a question:
 
 Install `uv` and Docker, then open a terminal in the `QQQ` project folder.
 
+Create a `.env` file in the project folder (the backend loads it automatically):
+
+```text
+POSTGRES_PASSWORD=choose-a-password
+TINKER_API_KEY=your-key               # Tinker-hosted Qwen models, used for question distillation and search planning
+# QQQ_LLM_MODEL=Qwen/Qwen3.5-9B       (optional; a Tinker model ID or a tinker://.../sampler_weights/... checkpoint)
+```
+
 ```powershell
 # Install project dependencies (creates .venv automatically)
 uv sync
 
-# Start PostgreSQL + pgvector (see the vector store guide below for details)
-$env:POSTGRES_PASSWORD = 'replace-with-your-password'
-docker compose -p qqq-citations -f app/vector_store/compose.yaml up -d
+# Start Postgres + pgvector (reads POSTGRES_PASSWORD from .env)
+docker compose --env-file .env -f app/vector_store/compose.yaml up -d
 
-# Key for the language model (router, search planner, and answer model)
-$env:ANTHROPIC_API_KEY = 'your-key'
-
-# Start the backend in the same terminal, so it sees both variables
-uv run uvicorn app.api:app --reload
+# Start the backend
+uv run --with uvicorn uvicorn app.api:app --reload
 ```
-
-On macOS or Linux, set the variables with `export POSTGRES_PASSWORD=...` and
-`export ANTHROPIC_API_KEY=...` instead.
-
-The model defaults to `anthropic:claude-haiku-5-5`. Set `QQQ_LLM_MODEL` to any
-LangChain `init_chat_model` string (and that provider's API key) to use a different
-model, such as a post-trained answer model served behind an OpenAI-compatible API.
 
 Open a second terminal in the same folder and start the UI:
 
@@ -48,15 +45,15 @@ Open a second terminal in the same folder and start the UI:
 uv run streamlit run main.py
 ```
 
-Open http://localhost:8501 and ask one research question. The backend searches arXiv,
-downloads and indexes the papers, retrieves the closest passages, and returns an answer
-whose claims cite those passages as `[S1]`, `[S2]`, .... Click a citation to see the
-PDF page with the cited passage highlighted, open the full highlighted PDF at that
-page, or show the whole document in the app. The first question about new papers
-takes a few minutes while they are downloaded and indexed; papers already in the
-database are reused.
+Open http://localhost:8501 to use the app. Keep both terminals running.
+Searches and PDF downloads require internet access.
 
-Keep both terminals running. Searches and PDF downloads require internet access.
+When you ask a question, the backend distills it, plans arXiv queries, downloads up to
+"Max papers" PDFs, converts them to Markdown, stores the embedded chunks in Postgres,
+retrieves the most relevant evidence chunks, and writes an answer whose claims cite them
+as `[S1]`, `[S2]`, .... Click a citation to see its PDF page with the cited passage
+highlighted. The first request downloads the MiniLM embedding model, so it is slower
+than later ones. See [app/README.md](app/README.md) for the endpoint details.
 
 ```powershell
 # Run tests (includes live arXiv requests)
@@ -69,19 +66,20 @@ uv run pytest -m "not integration"
 ## Run the frontend
 
 The Streamlit UI needs the database, a language model, and the backend running first.
-From the `QQQ` project folder (macOS/Linux shown; on Windows set variables with
-`$env:NAME = 'value'` instead of `export`):
+From the `QQQ` project folder:
 
 1. **Database:** open Docker Desktop, then run
-   `docker compose -p qqq-citations -f app/vector_store/compose.yaml up -d`
-   with `POSTGRES_PASSWORD` set.
-2. **Model:** either set `ANTHROPIC_API_KEY` (Claude, the default), or use a local Qwen
-   model with [Ollama](https://ollama.com): run `ollama serve`, then
-   `ollama pull qwen3:8b` once, and set `QQQ_LLM_MODEL=ollama:qwen3:8b`.
-3. **Backend:** in a terminal where those variables are set, run
-   `uv run uvicorn app.api:app --reload`. If you keep them in a `.env` file, load it
-   first with `set -a; source .env; set +a`.
-4. **Frontend:** in a second terminal, run `uv run streamlit run main.py` and open
+   `docker compose --env-file .env -f app/vector_store/compose.yaml up -d`.
+   Postgres listens on port 5433, so put `PGPORT=5433` in `.env` too.
+2. **Model:** set `TINKER_API_KEY` in `.env` (Tinker-hosted Qwen, the default). To run
+   without Tinker, use a local Qwen model with [Ollama](https://ollama.com) instead: run
+   `ollama serve`, then `ollama pull qwen3:8b` once, and set
+   `QQQ_LLM_MODEL=ollama:qwen3:8b` in `.env`.
+3. **Answer model (optional):** set `TINKER_ANSWER_CHECKPOINT` to the trained checkpoint
+   (see [app/README.md](app/README.md)). Without it, the model from step 2 writes the
+   cited answer.
+4. **Backend:** run `uv run uvicorn app.api:app --reload`. It reads `.env` on startup.
+5. **Frontend:** in a second terminal, run `uv run streamlit run main.py` and open
    http://localhost:8501.
 
 If the backend runs somewhere other than `http://127.0.0.1:8000`, set `API_BASE_URL`
@@ -124,10 +122,10 @@ QQQ/
 |   |-- __init__.py
 |   |-- schemas.py               # Request/response and model output models
 |   |-- api.py                   # HTTP endpoints
-|   |-- pipeline.py              # Question -> search -> index -> retrieve -> answer
-|   |-- answer.py                # Answer provider model prompt and citation checks
+|   |-- pipeline.py              # Question -> search -> ingest -> retrieve -> answer
+|   |-- answer.py                # Trained answer checkpoint, with a general-LLM fallback
 |   |-- distill.py               # Single-question router and search planner
-|   |-- llm.py                   # Structured LLM wrapper (QQQ_LLM_MODEL)
+|   |-- llm.py                   # Structured LLM calls (Tinker, or local Ollama)
 |   |-- search/
 |   |   |-- __init__.py
 |   |   |-- arxiv_client.py      # arXiv search and result normalization
@@ -135,8 +133,10 @@ QQQ/
 |   |-- documents/
 |   |   |-- download.py          # Safe arXiv PDF download and cache
 |   |   |-- convert.py           # PDF to Markdown with page mappings
+|   |   |-- ingest.py            # Downloaded paper -> vector store
 |   |   |-- highlight.py         # Locate cited passages in PDFs and highlight them
 |   |-- vector_store/            # PostgreSQL + pgvector storage and search
+|-- post-training/               # QASPER dataset and RL training of the answer model
 |-- tests/
 |   |-- fixtures/
 |-- scripts/                    # Utility scripts

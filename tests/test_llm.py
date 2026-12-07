@@ -10,7 +10,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from app.llm import LLMError, StructuredLLM, get_llm
+from app.llm import TINKER_BASE_URL, LLMError, StructuredLLM, get_llm
 from app.schemas import RouterDecision, RouterStatus
 
 
@@ -144,29 +144,52 @@ def test_max_attempts_must_be_positive():
         StructuredLLM(fake_model(), max_attempts=0)
 
 
-def test_get_llm_uses_env_model_and_deterministic_settings(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setenv("QQQ_LLM_MODEL", "anthropic:claude-test-model")
+def test_get_llm_targets_tinker_with_env_model(monkeypatch):
+    monkeypatch.setenv("TINKER_API_KEY", "test-key")
+    monkeypatch.setenv("QQQ_LLM_MODEL", "Qwen/Qwen-test")
+    monkeypatch.delenv("TINKER_BASE_URL", raising=False)
     llm = get_llm()
     assert isinstance(llm, StructuredLLM)
-    assert llm.chat_model.model == "claude-test-model"
-    assert llm.chat_model.temperature == 0
+    assert llm.chat_model.model_name == "Qwen/Qwen-test"
+    assert llm.chat_model.openai_api_base == TINKER_BASE_URL
+    assert llm.chat_model.openai_api_key.get_secret_value() == "test-key"
+    # Tinker ignores response_format, so structured output must use tool calling.
+    assert llm.structured_method == "function_calling"
 
 
 def test_get_llm_explicit_model_overrides_env(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setenv("QQQ_LLM_MODEL", "anthropic:claude-from-env")
-    assert get_llm("anthropic:claude-explicit").chat_model.model == "claude-explicit"
+    monkeypatch.setenv("TINKER_API_KEY", "test-key")
+    monkeypatch.setenv("QQQ_LLM_MODEL", "Qwen/from-env")
+    assert get_llm("tinker://run/sampler_weights/000080").chat_model.model_name == (
+        "tinker://run/sampler_weights/000080"
+    )
 
 
-def test_get_llm_ollama_caps_output_and_disables_thinking(monkeypatch):
-    """Ollama names the output cap num_predict; Qwen3-style thinking is turned off."""
-    monkeypatch.delenv("QQQ_LLM_MODEL", raising=False)
-    model = get_llm("ollama:qwen3:8b").chat_model
+def test_structured_method_is_forwarded():
+    seen = {}
+
+    class Recording(FakeToolChatModel):
+        def with_structured_output(self, schema, **kwargs):
+            seen.update(kwargs)
+            return super().with_structured_output(schema, include_raw=True)
+
+    model = Recording(messages=iter([tool_reply(DISTILLED)]), calls=[])
+    generate(StructuredLLM(model, structured_method="function_calling"))
+    assert seen["method"] == "function_calling"
+
+
+def test_get_llm_ollama_runs_locally_with_thinking_off(monkeypatch):
+    """An ollama: model is served by local Ollama, not Tinker, with an output cap."""
+    monkeypatch.setenv("QQQ_LLM_MODEL", "ollama:qwen3:8b")
+    llm = get_llm()
+    model = llm.chat_model
+    assert type(model).__name__ == "ChatOllama"
     assert model.model == "qwen3:8b"
     assert model.temperature == 0
-    assert model.num_predict == 1024
+    assert model.num_predict == 4096
     assert model.reasoning is False
+    # Local Qwen does not reliably call tools, so keep schema-constrained JSON.
+    assert llm.structured_method is None
 
 
 def test_get_llm_ollama_keeps_explicit_settings():

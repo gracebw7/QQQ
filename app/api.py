@@ -1,12 +1,22 @@
 import logging
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Query
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 
+from app.answer import AnswerModelError
+from app.documents.highlight import (
+    ChunkLocation,
+    PageOutOfRange,
+    highlighted_pdf,
+    locate_text,
+    render_page_png,
+)
 from app.schemas import (
     AskRequest,
     AskResponse,
@@ -20,32 +30,28 @@ from app.documents.download import (
     CACHE_DIR,
     valid_pdf,
 )
-from app.documents.highlight import (
-    ChunkLocation,
-    PageOutOfRange,
-    highlighted_pdf,
-    locate_text,
-    render_page_png,
-)
-from app.llm import LLMError
-from app.pipeline import (
-    SearchUnavailable,
-    load_chunk,
-    pdf_document_id,
-    run_question,
-)
+from app.llm import LLMError, StructuredLLM, get_llm
+from app.pipeline import UpstreamError, load_chunk, pdf_document_id, run_ask
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="QQQ Research API")
 
-DATABASE_UNAVAILABLE = "The vector database is unavailable. Is PostgreSQL running?"
+DATABASE_UNAVAILABLE = "The vector store is unavailable. Is Postgres running?"
 
-# Optional chunk to highlight; IDs come from AskResponse.sources[].chunk_id.
+# Optional chunk to highlight; IDs come from AskResponse.evidence[].chunk_id.
 ChunkId = Annotated[int | None, Query(ge=1)]
 
 NOT_FOUND = {404: {"description": "Unknown document, citation, or page"}}
-DB_DOWN = {503: {"description": "Vector database unavailable"}}
+DB_DOWN = {503: {"description": "Vector store unavailable"}}
+
+
+@lru_cache(maxsize=1)
+def get_llm_dep() -> StructuredLLM:
+    """Build the distillation LLM once per process."""
+    return get_llm()
 
 
 @app.get("/health")
@@ -91,29 +97,33 @@ def search(request: SearchRequest):
     )
 
 
-@app.post(
-    "/api/ask",
-    response_model=AskResponse,
-    responses={
-        502: {"description": "Language model or arXiv unavailable"},
-        **DB_DOWN,
-    },
-)
-def ask(request: AskRequest):
-    """Answer one research question with claims that cite retrieved passages."""
+@app.post("/api/ask", response_model=AskResponse)
+def ask(request: AskRequest, llm: StructuredLLM = Depends(get_llm_dep)):
+    """Retrieve evidence and generate a cited answer.
+
+    The trained checkpoint answers when ``TINKER_ANSWER_CHECKPOINT`` is set;
+    otherwise the configured LLM answers from the same evidence.
+    """
     try:
-        return run_question(request.question)
-    except LLMError as error:
-        logger.exception("Language model call failed")
+        return run_ask(request, llm)
+    except AnswerModelError as exc:
+        raise HTTPException(status_code=502, detail="The answer model is unavailable right now.") from exc
+    except LLMError as exc:
+        print(f"LLMError: {exc}")
         raise HTTPException(
             status_code=502,
-            detail="The language model is unavailable. Check QQQ_LLM_MODEL and its API key.",
-        ) from error
-    except SearchUnavailable as error:
-        raise HTTPException(status_code=502, detail="Unable to search arXiv right now.") from error
-    except psycopg.Error as error:
-        logger.exception("Vector store failed")
-        raise HTTPException(status_code=503, detail=DATABASE_UNAVAILABLE) from error
+            detail=str(exc)
+        ) from exc
+    except UpstreamError:
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to search arXiv right now."
+        )
+    except psycopg.OperationalError:
+        raise HTTPException(
+            status_code=503,
+            detail=DATABASE_UNAVAILABLE,
+        )
 
 
 def _cached_pdf(document_id: str) -> Path:

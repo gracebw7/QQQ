@@ -41,24 +41,27 @@ TOO_LONG_MESSAGE = (
 SEARCH_SYSTEM_PROMPT = """\
 You turn a research question into arXiv API search passes.
 
-Output 1-{n_max} queries. Each query covers ONE component of the question; use more queries
-only when the question has distinct sub-topics (e.g. a method AND a metric). Simple
-questions get a single query.
+Call the provided SearchPlan tool exactly once to submit your search plan.
 
-For each query give:
-- search_term: short keyword phrase (what a human would type).
-- arxiv_query: a valid arXiv `search_query` string. Use field prefixes (ti:, abs:, all:, cat:),
-  quote multi-word phrases, combine with AND / OR. Prefer abs: or all: over ti: for recall.
-  Add cat: only if the field is unambiguous (cs.CL, cs.LG, cs.CV, stat.ML, ...).
+Output 1-{n_max} queries. Each query covers ONE component of the
+question. Use more queries only when the question has distinct
+sub-topics. Simple questions get a single query.
+
+For each query:
+- search_term: short keyword phrase.
+- arxiv_query: valid arXiv search_query string.
+  Use field prefixes (ti:, abs:, all:, cat:).
+  Quote multi-word phrases and combine with AND / OR.
+  Prefer abs: or all: over ti: for recall.
+  Add cat: only if the field is unambiguous.
   Do not use date filters.
-- max_results: {k_default} unless the component is broad (then up to {k_max}).
+- max_results: {k_default} unless the component is broad
+  (then up to {k_max}).
 
-Example
-Question: How does LoRA reduce training memory compared to full fine-tuning?
-Queries:
- 1. search_term="LoRA memory", arxiv_query='abs:"low-rank adaptation" AND abs:memory'
- 2. search_term="parameter-efficient fine-tuning memory",
-    arxiv_query='all:"parameter-efficient fine-tuning" AND abs:memory'
+The queries argument must be a list of query objects,
+not a string containing a serialized list.
+
+Submit your answer through the tool call, not as plain text.
 """
 
 
