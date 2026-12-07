@@ -38,8 +38,19 @@ All four evaluations used the same 2,536 frozen test examples (matching input ha
 
 | File | Purpose |
 |---|---|
-| `RLtraining.py` | Prompt, response validation, reward components, and Qwen judge |
-| `train_qasper.py` | Sampling, RL updates, recovery checkpoints, evaluation, and baseline comparison |
+| `train_qasper.py` | Small entry point for training, resume, and evaluation; existing commands still work |
+| `RLtraining.py` | Compatibility imports and entry point for reward/judge checks |
+| `qasper_rl/prompts.py` | Policy and citation-judge prompts |
+| `qasper_rl/judge.py` | Fixed Qwen judge, retries, and verdict validation |
+| `qasper_rl/rewards.py` | Reward function and answer/evidence/support components |
+| `qasper_rl/validation.py` | Dataset and policy-response validation |
+| `qasper_rl/cli.py`, `settings.py` | Command-line parsing and editable defaults |
+| `qasper_rl/training.py` | Rollout groups, advantages, optimizer updates, and final save |
+| `qasper_rl/training_utils.py` | Data preparation, token alignment, scoring helpers, and file I/O |
+| `qasper_rl/checkpoints.py`, `provenance.py` | Recovery, source snapshots, and scoring-code fingerprints |
+| `qasper_rl/evaluation.py` | Evaluation, metrics, and baseline comparison |
+| `qasper_rl/run_setup.py`, `runner.py` | Resolve run inputs and manage remote client lifecycle |
+| `qasper_rl/reward_checks.py` | Offline regression checks and opt-in live judge checks |
 | `qasper_test_data.py` | Converts processed test rows into evaluation examples with grading references |
 | `qasper-convert.ipynb` | Prepares QASPER data and exports the training candidates |
 | `runs/` | Local folder: Run settings, checkpoint manifests, logs, frozen evaluation inputs, and results |
@@ -95,7 +106,7 @@ Issue here: model is gauranteed more points if it selects abstain correctly than
 
 ### New reward function
 
-Implemented by the current `RLtraining.py`
+Implemented in `qasper_rl/rewards.py` (also exported by `RLtraining.py`).
 
 | Condition | Final reward |
 |---|---:|
@@ -163,7 +174,9 @@ uv run --extra post-training python post-training/train_qasper.py --eval-base "P
 
 The runner defaults to 10 steps and evaluates all eligible test examples. With the default batch size of four, 495 steps covers roughly one pass through the original training data. Use `--resume` to continue an incomplete local run. `--help` shows the common options: modes, model, run directory, and step count.
 
-Less frequently changed settings (batch/group size, learning rate, token budget, data paths, and evaluation concurrency) live in `DEFAULTS` near the top of `train_qasper.py`. Existing command-line overrides still work; `--help-all` lists them. Resume restores the saved training settings, with the same allowed overrides as before. Editing defaults affects future launches, not an already running process.
+Less frequently changed settings (batch/group size, learning rate, token budget, data paths, and evaluation concurrency) live in `DEFAULTS` in `qasper_rl/settings.py`. Existing command-line overrides still work; `--help-all` lists them. Resume restores the saved training settings, with the same allowed overrides as before. Editing defaults affects future launches, not an already running process.
+
+New runs snapshot the entire `qasper_rl/` package along with the entry scripts. Scoring fingerprints cover the scoring modules; `legacy_hashes.json` recognizes the equivalent pre-split implementation and wrapper while that scoring bundle is unchanged. Existing run folders and manifests are not migrated or rewritten.
 
 ### Outputs
 
