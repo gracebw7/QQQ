@@ -1,0 +1,5 @@
+# Local run logs, prepared evaluation inputs and checkpoint manifests.
+runs/
+
+# Keep local evaluation copies and results out of Git.
+/evaluation/
