@@ -39,6 +39,24 @@ from qasper_test_data import prepare_test_candidates
 
 HERE = Path(__file__).resolve().parent
 
+# Less frequently changed settings live here. Legacy CLI overrides still work.
+DEFAULTS = dict(
+    judge_model=None,
+    train_data=DATASET_PATH,
+    test_data=HERE / "data/qasper/processed/test.jsonl",
+    baseline_output=None,
+    checkpoint_every=None,  # Resuming inherits the saved interval; new runs use 10.
+    batch_size=4,
+    group_size=4,
+    rank=16,
+    learning_rate=5e-5,
+    temperature=1.0,
+    max_tokens=1024,
+    eval_limit=0,
+    eval_concurrency=4,
+    seed=42,
+)
+
 
 def utc_now():
     """Return a UTC timestamp for run metadata."""
@@ -227,6 +245,29 @@ def datum_arrays(prompt, tokens, logprobs, advantage):
     }
 
 
+def score_group(samples, tokenizer, row, judge, samples_log, step, group_index):
+    """Log a complete group, or discard it if any judge call fails."""
+    rewards, responses, group_log = [], [], []
+    identity = dict(step=step + 1, group_index=group_index,
+                    question_id=row["question_id"], annotation_id=row["annotation_id"])
+    for sample in samples:
+        try:
+            response, scores = score_sample(sample, tokenizer, row, judge)
+        except JudgeOutputError as exc:
+            # A partial group would bias the group-relative baseline.
+            append_json(samples_log, {**identity, "status": "skipped_judge_error",
+                "error_type": type(exc).__name__,
+                "responses": [tokenizer.decode(s.tokens, skip_special_tokens=True) for s in samples]})
+            return None
+        rewards.append(scores["score"])
+        responses.append(response)
+        group_log.append({**identity, "scenario": row["scenario"], "response": response,
+                          "stop_reason": sample.stop_reason, **scores})
+    for entry in group_log:
+        append_json(samples_log, entry)
+    return rewards, responses
+
+
 def train_policy(service, judge, rows, args, run_dir, context_limit, recovery=None):
     """Create or restore LoRA + optimizer; preserve data order and retained recovery."""
     import tinker
@@ -280,28 +321,11 @@ def train_policy(service, judge, rows, args, run_dir, context_limit, recovery=No
                 ).result(timeout=300).sequences
                 if len(samples) != args.group_size:
                     raise ValueError("Sampler returned an incomplete response group")
-                rewards, responses, group_log = [], [], []
-                for sample in samples:
-                    try:
-                        response, scores = score_sample(sample, tokenizer, row, judge)
-                    except JudgeOutputError as exc:
-                        # Drop the WHOLE group: a partial group would bias its baseline.
-                        judge_error_groups += 1
-                        append_json(samples_log, {"step": step + 1, "group_index": group_index,
-                            "question_id": row["question_id"], "annotation_id": row["annotation_id"],
-                            "status": "skipped_judge_error", "error_type": type(exc).__name__,
-                            "responses": [tokenizer.decode(s.tokens, skip_special_tokens=True) for s in samples]})
-                        break
-                    rewards.append(scores["score"])
-                    responses.append(response)
-                    group_log.append({"step": step + 1, "group_index": group_index,
-                        "question_id": row["question_id"],
-                        "annotation_id": row["annotation_id"], "scenario": row["scenario"],
-                        "response": response, "stop_reason": sample.stop_reason, **scores})
-                if len(rewards) != len(samples):
+                scored = score_group(samples, tokenizer, row, judge, samples_log, step, group_index)
+                if scored is None:
+                    judge_error_groups += 1
                     continue
-                for entry in group_log:
-                    append_json(samples_log, entry)
+                rewards, responses = scored
                 rewards_seen.extend(rewards)
                 unique_response_counts.append(len(set(responses)))
                 if max(rewards) - min(rewards) < 1e-12:
@@ -427,9 +451,14 @@ def evaluate_checkpoint(service, judge, manifest_path, manifest, args, context_l
     import tinker
 
     rows = read_jsonl(manifest_path.parent / "evaluation_inputs.jsonl")
-    is_baseline = baseline_reference is not None
+    is_baseline = baseline_reference is not None or getattr(args, "eval_base_run", None) is not None
     concurrency = getattr(args, "eval_concurrency", 4)
-    output_dir = new_folder(manifest_path.parent, "baseline" if is_baseline else "eval")
+    output_dir = getattr(args, "baseline_output", None) if is_baseline else None
+    if output_dir is not None:
+        # Never overwrite predictions from an earlier baseline.
+        output_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        output_dir = new_folder(manifest_path.parent, "baseline" if is_baseline else "eval")
     metadata = dict(checkpoint=None if is_baseline else manifest,
                     evaluated_model=manifest.get("base_model"),
                     evaluation_kind="base_model" if is_baseline else "fine_tuned",
@@ -483,7 +512,7 @@ def evaluate_checkpoint(service, judge, manifest_path, manifest, args, context_l
     summary = {**metadata, "finished_at": utc_now(), **summarize_evaluation(results)}
     summary["status"] = "complete" if summary["errors"] == 0 else "incomplete"
     write_json(output_dir / "summary.json", summary)
-    if is_baseline:
+    if baseline_reference is not None:
         # Compare the same denominators; do not report deltas for incomplete evaluations.
         comparison = {"fine_tuned_evaluation": str(args.eval_base.resolve()),
                       "baseline_evaluation": str(output_dir.resolve()),
@@ -506,40 +535,67 @@ def evaluate_checkpoint(service, judge, manifest_path, manifest, args, context_l
     return output_dir
 
 
-def main():
-    """Select training, recovery, or evaluation and record the final run status."""
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def parse_args(argv=None):
+    """Expose everyday options; retain advanced flags for existing commands."""
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(description="Train QASPER, resume a run, or evaluate a checkpoint.",
+                                     epilog="Tuning defaults are in DEFAULTS near the top of this file. Use --help-all for legacy overrides.")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Prepare and validate data; no API calls")
     modes.add_argument("--eval-only", action="store_true", help="Evaluate latest saved run; no training/checkpoint save")
-    modes.add_argument("--eval-base", type=Path, metavar="EVAL_DIR",
-                       help="Evaluate original base model against a completed fine-tuned evaluation folder")
+    modes.add_argument("--eval-base", type=Path, nargs="?", const=Path("latest"), metavar="EVAL_DIR",
+                       help="Evaluate original base model against a completed evaluation (default: latest under --runs-dir)")
+    modes.add_argument("--eval-base-run", type=Path, nargs="?", const=Path("latest"), metavar="RUN_DIR",
+                       help="Evaluate base model using a run's frozen test inputs, even before training finishes")
     modes.add_argument("--resume", nargs="?", const="latest", metavar="RUN_DIR",
                        help="Resume latest incomplete recovery, or the specified run folder")
     parser.add_argument("--model", default=DEFAULT_JUDGE_MODEL)
-    parser.add_argument("--judge-model", default=None)
-    parser.add_argument("--train-data", type=Path, default=DATASET_PATH)
-    parser.add_argument("--test-data", type=Path, default=HERE / "data/qasper/processed/test.jsonl")
     parser.add_argument("--runs-dir", type=Path, default=HERE / "runs")
-    parser.add_argument("--steps", type=int, default=None, help="Total target steps, not additional steps (new run: 10)")
-    parser.add_argument("--checkpoint-every", type=int, default=None,
-                       help="Save rolling recovery every N optimizer updates (default: 10)")
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--group-size", type=int, default=4)
-    parser.add_argument("--rank", type=int, default=16)
-    parser.add_argument("--learning-rate", type=float, default=5e-5)
-    parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--max-tokens", type=int, default=1024)
-    parser.add_argument("--eval-limit", type=int, default=0, help="0 = all eligible test examples; set when creating a run")
-    parser.add_argument("--eval-concurrency", type=int, default=4,
-                       help="Concurrent evaluation examples; 1 restores sequential evaluation (default: 4)")
-    parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    parser.add_argument("--steps", type=int, default=None,
+                        help="Total target steps (new run: 10)")
+    parser.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
+    advanced = parser.add_argument_group("Advanced overrides (normally edit DEFAULTS)")
+    path_settings = {"train_data", "test_data", "baseline_output"}
+    for name, default in DEFAULTS.items():
+        value_type = Path if name in path_settings else int if name == "checkpoint_every" else type(default)
+        if name == "judge_model":
+            value_type = str
+        advanced.add_argument(
+            "--" + name.replace("_", "-"), type=value_type, default=default,
+            help=f"Default: {default}" if "--help-all" in argv else argparse.SUPPRESS,
+        )
+    if "--help-all" in argv:
+        parser.print_help()
+        parser.exit()
+    args = parser.parse_args(argv)
+    return parser, args
+
+
+def prepare_run(parser, args, argv=None):
+    """Resolve saved settings and inputs before opening any remote clients."""
+    train = manifest = manifest_path = None
+    if args.baseline_output is not None and args.eval_base is None and args.eval_base_run is None:
+        parser.error("--baseline-output requires --eval-base or --eval-base-run")
+    if args.baseline_output is not None and args.baseline_output.exists():
+        parser.error("--baseline-output must not already exist")
+    if args.eval_base == Path("latest"):
+        candidates = []
+        for summary_path in args.runs_dir.glob("run-*/eval-*/summary.json"):
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if summary.get("status") == "complete" and summary.get("checkpoint"):
+                candidates.append(summary_path)
+        if not candidates:
+            parser.error(f"No completed fine-tuned evaluation under {args.runs_dir}. Wait for training and evaluation to finish.")
+        args.eval_base = max(candidates, key=lambda path: path.stat().st_mtime).parent
+        print(f"Using completed evaluation: {args.eval_base}", flush=True)
     recovery = None
     baseline_reference = None
     if args.resume:
         allowed = {"--resume", "--runs-dir", "--steps", "--checkpoint-every", "--eval-concurrency"}
-        if any(arg.split("=")[0] not in allowed for arg in sys.argv[1:] if arg.startswith("--")):
+        if any(arg.split("=")[0] not in allowed for arg in (sys.argv[1:] if argv is None else argv) if arg.startswith("--")):
             parser.error("Resume restores run settings; only --steps, --checkpoint-every, --eval-concurrency and --runs-dir may be overridden")
         target, interval = args.steps, args.checkpoint_every
         try:
@@ -568,8 +624,30 @@ def main():
     if args.eval_limit < 0 or not math.isfinite(args.learning_rate) or args.learning_rate <= 0 \
             or not math.isfinite(args.temperature) or args.temperature <= 0:
         parser.error("Invalid learning rate, temperature, or evaluation limit")
-    evaluation_only = args.eval_only or args.eval_base is not None
-    if args.eval_base:
+    if args.eval_base_run is not None:
+        if args.eval_base_run == Path("latest"):
+            candidates = [p.parent for p in args.runs_dir.glob("run-*/config.json")
+                          if (p.parent / "evaluation_inputs.jsonl").is_file()]
+            if not candidates:
+                parser.error(f"No prepared training run under {args.runs_dir}")
+            args.eval_base_run = max(candidates, key=lambda p: p.name)
+        run_dir = args.eval_base_run
+        try:
+            config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+            rows = read_jsonl(run_dir / "evaluation_inputs.jsonl")
+            if not rows:
+                raise ValueError("Run has no frozen evaluation inputs")
+            for row in rows:
+                validate_record(row)
+            for key in ("model", "seed", "max_tokens"):
+                setattr(args, key, config[key])
+            args.judge_model = args.judge_model or config.get("judge_model")
+        except (OSError, ValueError, KeyError) as exc:
+            parser.error(str(exc))
+        manifest = {"base_model": args.model}
+        manifest_path = run_dir / "checkpoint.json"
+        print(f"Evaluating base model {args.model} using frozen inputs from {run_dir}", flush=True)
+    elif args.eval_base:
         try:
             baseline_reference = load_baseline_reference(args.eval_base)
         except (ValueError, OSError) as exc:
@@ -600,14 +678,20 @@ def main():
         train, _ = prepare_data(args, run_dir)
         if args.dry_run:
             print(f"Data validated without API calls. Inspect {run_dir / 'data_report.json'}")
-            return
+            return None
+    return run_dir, train, recovery, manifest_path, manifest, baseline_reference
+
+
+def run_remote(args, run_dir, train, recovery, manifest_path, manifest, baseline_reference):
+    """Train/evaluate with one service lifecycle and durable status reporting."""
+    evaluation_only = args.eval_only or args.eval_base is not None or args.eval_base_run is not None
     from dotenv import load_dotenv
     import tinker
 
     load_dotenv(HERE.parent / ".env", override=False)
     status = "errored"
     service = tinker.ServiceClient(display_name="qasper-rl-evaluation" if evaluation_only else "qasper-rl")
-    status_path = run_dir / ("latest_baseline_status.json" if args.eval_base else
+    status_path = run_dir / ("latest_baseline_status.json" if args.eval_base or args.eval_base_run else
                             "latest_evaluation_status.json" if args.eval_only else "run_status.json")
     write_json(status_path, {"status": "running", "started_at": utc_now()})
     try:
@@ -620,9 +704,7 @@ def main():
         with TinkerJudge(model=args.judge_model) as judge:
             if not evaluation_only:
                 manifest = train_policy(service, judge, train, args, run_dir, model.max_context_length, recovery)
-                # Read the committed manifest; it identifies the most recently saved checkpoint of this run.
                 manifest_path = run_dir / "checkpoint.json"
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             evaluate_checkpoint(service, judge, manifest_path, manifest, args, model.max_context_length, baseline_reference)
         status = "success"
         write_json(status_path, {"status": "complete", "finished_at": utc_now()})
@@ -638,6 +720,13 @@ def main():
         except Exception:
             if status == "success":
                 raise
+
+
+def main():
+    parser, args = parse_args()
+    run = prepare_run(parser, args)
+    if run is not None:
+        run_remote(args, *run)
 
 
 if __name__ == "__main__":

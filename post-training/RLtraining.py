@@ -1,3 +1,41 @@
+# Previous reward function (retained for reference; not executed):
+# def reward_function(response: str, record: dict, judge: Judge | None = None) -> dict:
+#     """Component reporting adapted from (GRACE RL github); new reward in [-1, 1].
+#
+#     Invalid format/decision: -1. Correct abstention: +1.
+#     Otherwise: .4 answer + .2 evidence + .4 support, capped at 0 if any
+#     claim lacks full support. Judge/API errors propagate instead of rewarding the policy.
+#     These starting weights and the strict gate need calibration before RL.
+#     """
+#     context = validate_record(record)
+#     result = dict(score=-1.0, format=0.0, choice=0.0, answer=0.0,
+#                   evidence=0.0, support=0.0, judgments=[], reason="")
+#     # GRACE Section 3.2: gate content scoring on valid format and the correct path.
+#     # Our penalties and pure-abstention branch differ from GRACE's reward scale.
+#     try:
+#         parsed = parse_response(response, context)
+#     except (ValueError, TypeError) as exc:
+#         return {**result, "reason": str(exc)}
+#     result["format"] = 1.0
+#     expected = "answer" if record["scenario"] == "positive" else "abstain"
+#     if parsed["decision"] != expected:
+#         return {**result, "reason": "Incorrect answer/abstain decision"}
+#     result["choice"] = 1.0
+#     if expected == "abstain":
+#         return {**result, "score": 1.0, "reason": "Correct abstention"}
+#     if judge is None:
+#         raise ValueError("A semantic judge is required for positive answers")
+#     claims = parsed["claims"]
+#     result["answer"] = answer_quality(claims, reference_answers(record))
+#     result["evidence"] = evidence_selection(claims, record["reference"]["gold_chunk_ids"])
+#     result["support"], result["judgments"] = citation_support(record["question"], claims, context, judge)
+#     result["score"] = .4 * result["answer"] + .2 * result["evidence"] + .4 * result["support"]
+#     if result["support"] < 1.0:
+#         result.update(score=0.0, reason="At least one claim lacks full citation support")
+#     else:
+#         result["reason"] = "All claims supported"
+#     return result
+
 """Score grounded QASPER responses and check cited claims with a fixed Qwen judge.
 
 Format/path gating and reference ROUGE-L follow GRACE, Section 3.2:
@@ -151,7 +189,7 @@ def reference_answers(record: dict) -> list[str]:
 
 def validate_record(record: dict) -> dict[int, str]:
     """Dataset errors raise; they must not become negative policy rewards."""
-    if record["scenario"] not in {"positive", "abstention"}:
+    if record["scenario"] not in {"positive", "abstention", "constructed_abstention"}:
         raise ValueError("Unknown scenario")
     chunks = record["evidence"]
     if any(type(c["chunk_id"]) is not int or not isinstance(c["content"], str) for c in chunks):
@@ -164,7 +202,7 @@ def validate_record(record: dict) -> dict[int, str]:
         raise ValueError("Gold evidence missing from context")
     if record["scenario"] == "positive" and (not gold or not reference_answers(record)):
         raise ValueError("Positive example needs gold evidence and an answer")
-    if record["scenario"] == "abstention" and gold:
+    if record["scenario"] in {"abstention", "constructed_abstention"} and gold:
         raise ValueError("Abstention example must not contain gold IDs")
     return context
 
@@ -313,10 +351,10 @@ def citation_support(question: str, claims: list[dict], context: dict[int, str],
 def reward_function(response: str, record: dict, judge: Judge | None = None) -> dict:
     """Component reporting adapted from (GRACE RL github); new reward in [-1, 1].
 
-    Invalid format/decision: -1. Correct abstention: +1.
-    Otherwise: .4 answer + .2 evidence + .4 support, capped at 0 if any
-    claim lacks full support. Judge/API errors propagate instead of rewarding the policy.
-    These starting weights and the strict gate need calibration before RL.
+    Invalid format/decision: -1. Correct abstention: +0.5.
+    Fully supported answers: .5 + .5 * (.7 answer + .3 evidence).
+    Otherwise: -.5 + .5 * support. Judge/API errors propagate instead of
+    rewarding the policy. These starting weights need calibration before RL.
     """
     context = validate_record(record)
     result = dict(score=-1.0, format=0.0, choice=0.0, answer=0.0,
@@ -333,18 +371,19 @@ def reward_function(response: str, record: dict, judge: Judge | None = None) -> 
         return {**result, "reason": "Incorrect answer/abstain decision"}
     result["choice"] = 1.0
     if expected == "abstain":
-        return {**result, "score": 1.0, "reason": "Correct abstention"}
+        return {**result, "score": 0.5, "reason": "Correct abstention"}
     if judge is None:
         raise ValueError("A semantic judge is required for positive answers")
     claims = parsed["claims"]
     result["answer"] = answer_quality(claims, reference_answers(record))
     result["evidence"] = evidence_selection(claims, record["reference"]["gold_chunk_ids"])
     result["support"], result["judgments"] = citation_support(record["question"], claims, context, judge)
-    result["score"] = .4 * result["answer"] + .2 * result["evidence"] + .4 * result["support"]
     if result["support"] < 1.0:
-        result.update(score=0.0, reason="At least one claim lacks full citation support")
+        result.update(score=-0.5 + 0.5 * result["support"],
+                      reason="Incomplete citation support; graded by fully supported claim fraction")
     else:
-        result["reason"] = "All claims supported"
+        result["score"] = 0.5 + 0.5 * (0.7 * result["answer"] + 0.3 * result["evidence"])
+        result["reason"] = "All claims supported; graded by answer quality and evidence selection"
     return result
 
 
@@ -357,7 +396,8 @@ def load_small_subset(path=DATASET_PATH, positives=20, abstentions=10, seed=42) 
     rng = random.Random(seed)
     subset = []
     for scenario, count in (("positive", positives), ("abstention", abstentions)):
-        candidates = [r for r in rows if r["scenario"] == scenario]
+        candidates = [r for r in rows if r["scenario"] == scenario
+                      or (scenario == "abstention" and r["scenario"] == "constructed_abstention")]
         subset.extend(rng.sample(candidates, count))
     rng.shuffle(subset)
     return subset
